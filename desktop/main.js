@@ -8,11 +8,101 @@ const CORE_PATH = app.isPackaged
   ? path.join(process.resourcesPath, 'codex-quota.js')
   : path.join(__dirname, '..', 'local', 'codex-quota.js');
 const { queryQuota } = require(CORE_PATH);
+const { HistoryService } = require('./history-service');
+const { createSpeedScanner } = require('./speed-service');
+const scanSpeed = createSpeedScanner();
+const fs = require('node:fs').promises;
 const PAGE_PATH = path.join(__dirname, 'ui', 'index.html');
 const PAGE_URL = pathToFileURL(PAGE_PATH).href;
 const USAGE_URL = 'https://chatgpt.com/codex/cloud/settings/analytics#usage';
 let mainWindow = null;
 let pendingQuery = null;
+let history = null;
+const MAX_EXPORT_CHARS = 20 * 1024 * 1024;
+
+/** 固定 IPC 包装：历史错误作为结构化结果返回，不让页面依赖 Electron 异常前缀。 */
+function historyHandler(name, action) {
+  ipcMain.handle('history:' + name, async (event, ...args) => {
+    checkSender(event);
+    try { return { ok: true, data: await action(...args) }; }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
+}
+
+/** 写操作最后一步使用系统确认；默认取消，并明确要求关闭 Codex 及其 CLI。 */
+async function confirmHistoryWrite(action) {
+  const result = await dialog.showMessageBox(mainWindow, {
+    type: 'warning', title: action, buttons: ['取消', '已退出 Codex，继续'],
+    defaultId: 0, cancelId: 0,
+    message: '请先退出 Codex 桌面应用及所有使用此数据目录的 CLI / IDE 会话。',
+    detail: '继续后会修改所选会话与索引。程序会验证预览快照并保留备份；不能保证跨账号或供应商继续聊天。',
+    noLink: true,
+  });
+  return result.response === 1;
+}
+
+/** 所有历史操作均由用户点击触发；启动只创建服务，不读取实际记录或凭据。 */
+function registerHistory() {
+  history = new HistoryService(path.join(app.getPath('userData'), 'history-backups'), (notice) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:notice', notice);
+  });
+  historyHandler('info', () => ({ home: history.home, backupRoot: history.backupRoot }));
+  historyHandler('choose-home', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, { title: '选择 Codex 数据目录（包含 sessions 的 .codex 文件夹）', properties: ['openDirectory'] });
+    return result.canceled ? null : history.setHome(result.filePaths[0]);
+  });
+  historyHandler('scan', () => history.scan());
+  historyHandler('speed', (options) => history.exclusive(() => scanSpeed(history.home, options)));
+  historyHandler('choose-database', async () => {
+    const result = await dialog.showOpenDialog(mainWindow, { title: '选择当前 Codex 使用的状态数据库',
+      defaultPath: history.home, properties: ['openFile'], filters: [{ name: 'SQLite 状态库', extensions: ['sqlite'] }] });
+    return result.canceled ? null : history.setDatabase(result.filePaths[0]);
+  });
+  historyHandler('read', (key) => history.exclusive(() => history.read(key)));
+  historyHandler('preview', (keys, unarchive) => history.preview(keys, unarchive === true));
+  historyHandler('apply', async (token) => {
+    if (!(await confirmHistoryWrite('执行选中会话修复'))) return { canceled: true };
+    return history.apply(token);
+  });
+  historyHandler('backups', () => history.backups());
+  historyHandler('backup-all', () => history.backupAll((progress) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:backup-progress', progress);
+  }));
+  historyHandler('open-backup', async (id) => {
+    const error = await shell.openPath(await history.backupDirectory(id));
+    if (error) throw new Error('备份目录无法打开：' + error);
+    return null;
+  });
+  historyHandler('open-backups', async () => {
+    const error = await shell.openPath(history.backupRoot);
+    if (error) throw new Error('备份目录尚不存在或无法打开：' + error);
+    return null;
+  });
+  historyHandler('restore', async (id) => {
+    if (!(await confirmHistoryWrite('撤销选中备份对应的修复'))) return { canceled: true };
+    return history.restore(id);
+  });
+  historyHandler('watch', (enabled) => enabled === true ? history.startWatch() : history.stopWatch());
+  historyHandler('export', (keys) => history.exclusive(async () => {
+    const records = history.selected(keys);
+    const sections = ['# Codex 聊天记录导出\n\n仅包含可见用户与助手文字，不包含加密推理、工具输出或图片附件。\n'];
+    let size = sections[0].length;
+    for (const item of records) {
+      const view = await history.read(item.key, true);
+      if (view.warnings.length) throw new Error('记录存在损坏内容，未导出：' + item.title + '；' + view.warnings.join('；'));
+      const section = '\n## ' + view.title.replace(/[\r\n]/g, ' ') + '\n\n会话 ID：' + view.id + '\n' +
+        view.messages.map((message) => '\n### ' + (message.role === 'user' ? '用户' : '助手') +
+          (message.timestamp ? ' · ' + message.timestamp : '') + '\n\n' + message.text + '\n').join('');
+      size += section.length;
+      if (size > MAX_EXPORT_CHARS) throw new Error('导出文字超过 20 MB，请减少选中会话。尚未写入文件。');
+      sections.push(section);
+    }
+    const result = await dialog.showSaveDialog(mainWindow, { title: '导出选中聊天记录', defaultPath: 'codex-history-export.md', filters: [{ name: 'Markdown', extensions: ['md'] }] });
+    if (result.canceled) return { canceled: true };
+    await fs.writeFile(result.filePath, sections.join('\n'), { encoding: 'utf8', mode: 0o600 });
+    return { file: result.filePath, count: records.length };
+  }));
+}
 
 /** 只接受本地顶层窗口发起的动作，子框架或跳转后的页面不能调用查询。 */
 function checkSender(event) {
@@ -75,10 +165,12 @@ if (!app.requestSingleInstanceLock()) {
       checkSender(event);
       return shell.openExternal(USAGE_URL);
     });
+    registerHistory();
     createWindow();
   }).catch((error) => {
     dialog.showErrorBox('启动失败', error.message);
     app.quit();
   });
   app.on('window-all-closed', () => app.quit());
+  app.on('before-quit', () => history?.stopWatch());
 }

@@ -7,13 +7,19 @@
   <title>Codex 额度查询</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="app.js"></script>
+  <script defer src="navigation.js"></script>
+  <script defer src="history.js"></script>
+  <script defer src="speed.js"></script>
 </head>
 <body>
   <main>
     <header>
-      <div class="brand"><div class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m9 9 7 7-7 7m11 0h6"/></svg></div><div><h1>Codex 额度查询</h1><p>额度与重置卡</p></div></div>
+      <div class="brand"><div class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="m9 9 7 7-7 7m11 0h6"/></svg></div><div><h1>Codex 额度查询</h1><p>额度、聊天记录与输出速度</p></div></div>
       <button id="refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 8a8 8 0 0 0-14-3L3 8m0-5v5h5M4 16a8 8 0 0 0 14 3l3-3m0 5v-5h-5"/></svg><span>刷新额度</span></button>
     </header>
+    <nav class="app-tabs" aria-label="功能导航"><button id="tab-quota" aria-pressed="true">额度概览</button><button id="tab-history" aria-pressed="false">聊天记录</button><button id="tab-speed" aria-pressed="false">输出测速</button></nav>
+    <div id="switch-notice" class="message" role="status" hidden></div>
+    <div id="quota-panel">
     <div class="account"><strong id="email">正在读取账号…</strong><span class="badge" id="plan" hidden></span><span class="updated" id="updated">查询中</span></div>
     <div id="error" class="message error" role="alert" hidden></div>
     <div id="notice" class="message" role="status" hidden></div>
@@ -21,9 +27,51 @@
       <article class="quota-card" id="primary"><h2>5 小时窗口</h2><div class="numbers"><div><strong class="percent">—</strong><span class="remaining">剩余</span></div><span class="used">等待查询</span></div><div class="bar" role="progressbar" aria-label="5 小时窗口剩余额度" aria-valuemin="0" aria-valuemax="100"><div class="fill"></div></div><div class="reset-row"><span class="reset">重置时间待查询</span><span class="countdown">—</span></div></article>
       <article class="quota-card" id="secondary"><h2>每周窗口</h2><div class="numbers"><div><strong class="percent">—</strong><span class="remaining">剩余</span></div><span class="used">等待查询</span></div><div class="bar" role="progressbar" aria-label="每周窗口剩余额度" aria-valuemin="0" aria-valuemax="100"><div class="fill"></div></div><div class="reset-row"><span class="reset">重置时间待查询</span><span class="countdown">—</span></div></article>
     </section>
+    <section id="extra-quota" class="credits" hidden aria-labelledby="extra-quota-title"><div class="section-title"><h2 id="extra-quota-title">模型专属额度</h2></div><p class="hint">独立于通用额度，仅显示接口实际提供的窗口</p><div id="extra-quota-windows" class="windows"></div><p id="extra-quota-warning" class="hint" role="status" hidden></p></section>
     <section class="credits" aria-labelledby="credits-title"><div class="section-title"><h2 id="credits-title">重置卡</h2><span class="badge" id="card-count">等待查询</span></div><p class="hint">按到期时间排序</p><div id="cards"><div class="empty">正在获取可用重置卡…</div></div></section>
     <footer><span>重置卡使用请前往官方用量页</span><button class="small" id="open-usage"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7-11 11M10 3H3v18h18v-7"/></svg>打开官方用量页</button></footer>
     <div class="privacy"><span class="status-dot"></span><span id="status">数据仅在本机显示</span></div>
+    </div>
+    <section id="history-panel" hidden aria-labelledby="history-heading">
+      <div class="history-heading"><div><h2 id="history-heading">聊天记录管理</h2><p>先诊断，再恢复。默认只读，不自动修改历史。</p></div><button id="history-scan">扫描与诊断</button></div>
+      <div class="source-row"><span id="history-home">尚未读取数据目录</span><button id="history-database" class="small">选择状态库</button><button id="history-source" class="small">选择数据目录</button></div>
+      <div class="history-controls"><label><input type="checkbox" id="history-watch"> 监测账号 / 供应商切换（只提醒）</label><span id="history-provider">供应商：待扫描</span></div>
+      <div id="history-message" class="message" role="status" hidden></div>
+      <details id="history-diagnostics" hidden><summary>扫描诊断与限制</summary><ul id="history-warnings"></ul></details>
+      <div class="history-toolbar"><input id="history-search" type="search" placeholder="搜索标题、项目路径、供应商或会话 ID" aria-label="搜索聊天记录"><select id="history-filter" aria-label="筛选会话"><option value="all">全部记录</option><option value="issues">有诊断提示</option><option value="archived">已归档</option></select></div>
+      <div class="selection-row"><label><input type="checkbox" id="history-select-all"> 选中当前筛选结果（最多 200 条）</label><span id="history-count">尚未扫描</span></div>
+      <div class="history-layout"><div id="history-list" class="history-list"><div class="empty">点击“扫描与诊断”读取所选目录。不会自动扫描。</div></div><article id="history-view" class="history-view"><h3>记录预览</h3><p class="hint">点击记录查看用户与助手文字。</p></article></div>
+      <div class="history-actions"><label><input type="checkbox" id="history-unarchive"> 同时取消选中记录的归档</label><div><button id="history-export" class="small">导出 Markdown</button><button id="history-preview">预览选中修复</button></div></div>
+      <section id="history-plan" class="history-plan" hidden><h3>修复预览</h3><p class="hint">不会改历史模型或聊天正文。跨账号 / 供应商继续聊天仍可能失败。</p><ul id="history-plan-items"></ul><button id="history-apply">备份并执行修复</button></section>
+      <section class="backup-section"><div class="history-heading"><div><h3>备份与还原</h3><p class="hint">全量备份无需扫描或勾选；撤销修复仍仅针对修复备份。</p></div><div><button id="history-backup-all">备份全部聊天</button><button id="history-backup-folder" class="small">打开备份目录</button><button id="history-backups" class="small">读取备份列表</button></div></div><p class="hint">备份当前目录的全部会话、归档、聊天索引及相关数据库，不含登录凭据。请先退出使用该目录的 Codex 会话；源数据变化时备份会标记失败。全量备份保留原始文件供手动恢复，不会通过“撤销修复”整库覆盖。</p><div id="history-backup-list" class="backup-list"><p class="hint">点击读取备份列表。备份保存在工具的应用数据目录，不会上传。</p></div></section>
+    </section>
+    <section id="speed-panel" hidden aria-labelledby="speed-heading">
+      <div class="history-heading"><div><h2 id="speed-heading">输出测速</h2><p>分析已有 Codex 会话的有效输出速度，不额外调用模型。</p></div><button id="speed-scan">分析输出速度</button></div>
+      <div class="source-row"><span id="speed-home">点击页签读取数据目录</span><span>与聊天记录共用数据目录，可在聊天记录页更换</span></div>
+      <div class="history-toolbar speed-filters">
+        <label>时间范围<select id="speed-days"><option value="1">最近 24 小时</option><option value="7" selected>最近 7 天</option><option value="30">最近 30 天</option><option value="0">全部时间</option></select></label>
+        <label>模型<select id="speed-model"><option value="">全部模型</option></select></label>
+        <label>推理档位<select id="speed-effort"><option value="">全部推理档位</option></select></label>
+        <label>来源<select id="speed-source"><option value="">全部来源</option></select></label>
+        <label class="speed-session-filter">会话<select id="speed-session"><option value="">全部会话</option></select></label>
+      </div>
+      <div id="speed-message" class="message" role="status">点击“分析输出速度”开始只读扫描。默认不自动扫描。</div>
+      <details class="speed-help"><summary>统计口径与 GitHub 工具参考</summary><p>有效速度 = 输出 token 总数 ÷ 对应请求耗时总和，不取各次速度的算术平均。请求从最后一条用户消息或本地工具结果计时，到本次助手输出 / 工具调用发出结束，排除可识别的本地工具执行时间。</p><p>耗时仍包含首 token 等待、推理、网络与客户端开销；输出包含推理和工具调用文本。扣除推理后的速度也不等于屏幕可见文字速度。日志没有逐 token 到达时间，因此不提供精确 TTFT 或纯流式生成速度。缺少推理计数时显示“—”。</p><p>兼容新旧用量记录并去重；来源取自日志，子代理单独标记。重复扫描可复用内存结果，文件变化后重新读取，换目录或退出应用后清空。同一会话 ID 的多文件仍排除并提示，统计不保证覆盖所有分页记录。</p><p>参考 ccusage 与 CodexBar 的本地用量分析思路，自行实现计时；未安装或集成第三方工具代码。LLMPerf、LLMeter 适合额外发送 API 请求的主动测速，项目链接见 README。本页只读取 sessions / archived_sessions，不读取登录凭据、不上传记录。</p></details>
+      <details id="speed-diagnostics" class="speed-help" hidden><summary>未统计文件与扫描限制</summary><ul id="speed-warnings"></ul></details>
+      <div id="speed-results" hidden>
+        <div class="speed-metrics">
+          <article class="quota-card"><h3>平均有效速度（含推理）</h3><strong id="speed-total">—</strong><span>token / 秒</span></article>
+          <article class="quota-card"><h3>扣除推理后的速度</h3><strong id="speed-non-reasoning">—</strong><span>token / 秒</span></article>
+          <article class="quota-card"><h3>输出 token</h3><strong id="speed-tokens">—</strong><span id="speed-duration">—</span></article>
+        </div>
+        <p id="speed-count" class="hint"></p><p id="speed-empty" class="empty" hidden>当前范围没有有效样本。可扩大时间范围或清除筛选；缺少用量、模型或计时边界的旧记录无法测速。</p>
+        <h3>按模型与推理档位汇总</h3>
+        <div class="speed-table"><table><thead><tr><th>模型</th><th>推理档位</th><th>请求数</th><th>输出 token</th><th>耗时（秒）</th><th>有效 token/秒</th><th>非推理 token/秒</th></tr></thead><tbody id="speed-groups"></tbody></table></div>
+        <h3>请求明细</h3>
+        <div class="speed-table"><table><thead><tr><th>时间</th><th>模型 / 档位</th><th>来源</th><th>输出 token</th><th>推理 token</th><th>耗时（秒）</th><th>token/秒</th><th>会话 ID</th></tr></thead><tbody id="speed-samples"></tbody></table></div>
+        <button id="speed-more" class="small load-more" hidden>加载更多请求</button>
+      </div>
+    </section>
   </main>
   <template id="card-template"><article class="ticket"><div class="ticket-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 5h18v5a2 2 0 0 0 0 4v5H3v-5a2 2 0 0 0 0-4V5Zm9 1v2m0 3v2m0 3v2"/></svg></div><div class="ticket-name"><strong></strong><span>重置卡</span></div><span class="expiry"></span><span class="ticket-countdown"></span></article></template>
 </body>

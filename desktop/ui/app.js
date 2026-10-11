@@ -10,6 +10,7 @@ const MEDIUM_REMAINING_PERCENT = 30;
 const PLAN_NAMES = { free: 'Free', prolite: 'Pro Lite', plus: 'Plus', pro: 'Pro', team: 'Team', business: 'Business', enterprise: 'Enterprise' };
 const CARD_AVAILABLE = 'available';
 const FULL_RESET_TITLE = 'Full reset (Weekly + 5 hr)';
+const EXTRA_QUOTA_TITLE = '模型专属额度';
 let loading = false;
 let result = null;
 let countdowns = [];
@@ -42,7 +43,7 @@ function resetTime(win) {
 
 /** 渲染额度窗口：进度条和大号数字都表示剩余百分比。 */
 function renderWindow(id, win) {
-  const root = element(id);
+  const root = typeof id === 'string' ? element(id) : id;
   const known = win && Number.isFinite(win.used_percent);
   const used = known ? Math.min(100, Math.max(0, win.used_percent)) : null;
   const remaining = known ? 100 - used : null;
@@ -57,6 +58,39 @@ function renderWindow(id, win) {
   root.querySelector('.reset').textContent = reset !== null ? `${dateText(reset)} 重置` : '重置时间未知';
   root.querySelector('.countdown').textContent = '—';
   if (reset !== null) countdowns.push({ element: root.querySelector('.countdown'), time: reset });
+}
+
+/** 可选模型额度逐窗口校验；坏数据明确提示，不影响通用额度与有效的其他窗口。 */
+function renderExtraQuota(data) {
+  const section = element('extra-quota');
+  const list = element('extra-quota-windows');
+  const warning = element('extra-quota-warning');
+  list.replaceChildren(); warning.hidden = true; section.hidden = true;
+  const limits = data?.additional_rate_limits;
+  if (limits == null) return;
+  let malformed = !Array.isArray(limits);
+  if (Array.isArray(limits)) limits.forEach((limit) => {
+    if (!limit || !limit.rate_limit || typeof limit.rate_limit !== 'object') { malformed = true; return; }
+    const name = [limit.limit_name, limit.metered_feature].find((value) => typeof value === 'string' && value.trim()) || EXTRA_QUOTA_TITLE;
+    let found = false;
+    [['primary_window', '短期窗口'], ['secondary_window', '长期窗口']].forEach(([key, label]) => {
+      const win = limit.rate_limit[key];
+      if (win == null) return;
+      found = true;
+      if (!Number.isFinite(win.used_percent)) { malformed = true; return; }
+      const row = element('primary').cloneNode(true);
+      row.removeAttribute('id');
+      row.querySelector('h2').textContent = `${name} · ${label}`;
+      row.querySelector('.bar').setAttribute('aria-label', `${name} ${label}剩余额度`);
+      list.append(row); renderWindow(row, win);
+    });
+    if (!found) malformed = true;
+  });
+  if (malformed) {
+    warning.textContent = '部分模型额度结构未识别，未统计这些窗口；请在官方用量页核对。';
+    warning.hidden = false;
+  }
+  section.hidden = !list.children.length && !malformed;
 }
 
 /** 重置卡独立失败时显示真实错误和已知汇总；不把明细失败展示成没有卡片。 */
@@ -124,6 +158,7 @@ async function refresh() {
   element('updated').textContent = '查询中';
   renderWindow('primary', null);
   renderWindow('secondary', null);
+  renderExtraQuota(null);
   element('card-count').textContent = '等待查询';
   element('cards').replaceChildren();
   try {
@@ -136,6 +171,7 @@ async function refresh() {
     element('updated').textContent = `更新于 ${new Date(result.fetchedAt).toLocaleTimeString('zh-CN', { hour12: false })}`;
     renderWindow('primary', data.rate_limit.primary_window);
     renderWindow('secondary', data.rate_limit.secondary_window);
+    renderExtraQuota(data);
     if (data.rate_limit.limit_reached) {
       element('notice').textContent = '当前限额已用尽，请等待重置或前往官方用量页查看。';
       element('notice').hidden = false;

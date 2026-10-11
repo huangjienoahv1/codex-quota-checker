@@ -1,0 +1,239 @@
+'use strict';
+
+/** 历史界面只调用固定 IPC；首次打开只展示路径，不扫描、不监测、不执行修复。 */
+(() => {
+  const MAX_SELECTED = 200;
+  const PAGE_SIZE = 100;
+  const el = (id) => document.getElementById(id);
+  let records = [];
+  let selected = new Set();
+  let plan = null;
+  let busy = false;
+  let initialized = false;
+  let shown = PAGE_SIZE;
+  let viewRevision = 0;
+  const controls = ['history-scan', 'history-source', 'history-database', 'history-watch', 'history-preview', 'history-apply', 'history-export', 'history-backups', 'history-backup-all', 'history-select-all', 'history-unarchive'];
+
+  async function call(name, ...args) {
+    const response = await window.historyApp[name](...args);
+    if (!response.ok) throw new Error(response.error);
+    return response.data;
+  }
+
+  function message(text, error = false) {
+    el('history-message').textContent = text;
+    el('history-message').classList.toggle('error', error);
+    el('history-message').hidden = !text;
+  }
+
+  function invalidatePlan() { plan = null; el('history-plan').hidden = true; }
+
+  /** 操作期间禁用入口并让出渲染时间；错误明确显示，取消不当作成功。 */
+  async function work(action, progress) {
+    if (busy) return;
+    busy = true;
+    controls.forEach((id) => { el(id).disabled = true; });
+    message(progress);
+    try { await action(); }
+    catch (error) { message(error.message, true); }
+    finally { busy = false; controls.forEach((id) => { el(id).disabled = false; }); }
+  }
+
+  function filtered() {
+    const term = el('history-search').value.trim().toLocaleLowerCase();
+    const filter = el('history-filter').value;
+    return records.filter((item) => (filter !== 'issues' || item.issues.length) && (filter !== 'archived' || item.archived) &&
+      (!term || [item.title, item.cwd, item.provider, item.id].some((value) => String(value).toLocaleLowerCase().includes(term))));
+  }
+
+  /** 标题、正文、路径和诊断均使用 textContent，历史文本不能注入 HTML 或脚本。 */
+  function renderList() {
+    const visible = filtered();
+    el('history-count').textContent = `${visible.length} 条记录 · 已选 ${selected.size} 条`;
+    el('history-select-all').checked = visible.length > 0 && visible.every((item) => selected.has(item.key));
+    el('history-select-all').indeterminate = visible.some((item) => selected.has(item.key)) && !el('history-select-all').checked;
+    const list = el('history-list');
+    list.replaceChildren();
+    if (!visible.length) {
+      const empty = document.createElement('div'); empty.className = 'empty'; empty.textContent = '没有匹配的记录'; list.append(empty);
+    }
+    visible.slice(0, shown).forEach((item) => {
+      const row = document.createElement('div'); row.className = 'history-record';
+      const check = document.createElement('input'); check.type = 'checkbox'; check.checked = selected.has(item.key);
+      check.setAttribute('aria-label', '选中 ' + item.title);
+      check.addEventListener('change', () => {
+        if (busy) { check.checked = selected.has(item.key); return; }
+        if (check.checked && selected.size >= MAX_SELECTED) { check.checked = false; message('一次最多选择 200 条会话。', true); return; }
+        if (check.checked) selected.add(item.key); else selected.delete(item.key);
+        invalidatePlan(); renderList();
+      });
+      const button = document.createElement('button'); button.className = 'record-button';
+      const title = document.createElement('strong'); title.textContent = item.title;
+      const meta = document.createElement('span'); meta.textContent = `${item.provider} · ${item.archived ? '已归档' : '未归档'} · ${new Date(item.updatedAt).toLocaleDateString('zh-CN')}`;
+      const cwd = document.createElement('span'); cwd.className = 'record-cwd'; cwd.textContent = item.cwd || '项目路径未提供';
+      const issues = document.createElement('span'); issues.className = 'record-issues'; issues.textContent = item.issues.join(' · ') || '未发现索引或供应商异常';
+      button.append(title, meta, cwd, issues);
+      button.addEventListener('click', () => showRecord(item));
+      row.append(check, button); list.append(row);
+    });
+    if (visible.length > shown) {
+      const more = document.createElement('button'); more.className = 'small load-more'; more.textContent = '加载更多记录';
+      more.addEventListener('click', () => { shown += PAGE_SIZE; renderList(); }); list.append(more);
+    }
+  }
+
+  async function showRecord(item) {
+    if (busy) return;
+    const revision = ++viewRevision;
+    await work(async () => {
+      const view = await call('read', item.key);
+      if (revision !== viewRevision) return;
+      const root = el('history-view'); root.replaceChildren();
+      const heading = document.createElement('h3'); heading.textContent = view.title;
+      const id = document.createElement('p'); id.className = 'hint'; id.textContent = '会话 ID：' + view.id;
+      root.append(heading, id);
+      if (view.warnings.length) { const note = document.createElement('p'); note.className = 'record-issues'; note.textContent = view.warnings.join('；'); root.append(note); }
+      if (!view.messages.length) { const empty = document.createElement('p'); empty.textContent = '没有可识别的用户与助手文字。原始记录仍保留。'; root.append(empty); }
+      view.messages.forEach((entry) => {
+        const article = document.createElement('section'); article.className = 'chat-message ' + entry.role;
+        const label = document.createElement('strong'); label.textContent = (entry.role === 'user' ? '用户' : '助手') + (entry.timestamp ? ' · ' + new Date(entry.timestamp).toLocaleString('zh-CN') : '');
+        const text = document.createElement('pre'); text.textContent = entry.text;
+        article.append(label, text); root.append(article);
+      });
+      message('已读取选中记录；没有修改原始会话。');
+    }, '正在读取记录…');
+  }
+
+  async function scan() {
+    renderScan(await call('scan'));
+    el('switch-notice').hidden = true;
+  }
+
+  function renderScan(result) {
+    invalidatePlan(); viewRevision++;
+    el('history-view').replaceChildren();
+    records = result.records; selected = new Set(); shown = PAGE_SIZE;
+    el('history-home').textContent = result.home;
+    el('history-provider').textContent = '当前供应商：' + result.provider;
+    const warnings = el('history-warnings'); warnings.replaceChildren();
+    const notes = ['元数据扫描每个文件前 300 行；浏览和导出读取完整文件。诊断提示不等于已确认 Codex 侧边栏隐藏。',
+      '状态库：' + (result.dbPath || '未选定或不存在'), ...result.warnings];
+    notes.forEach((text) => { const item = document.createElement('li'); item.textContent = text; warnings.append(item); });
+    el('history-diagnostics').hidden = false;
+    renderList();
+    message(`扫描完成，共 ${records.length} 条本地记录。未修改任何文件。`);
+  }
+
+  async function backups() {
+    const list = await call('backups');
+    const root = el('history-backup-list'); root.replaceChildren();
+    if (!list.length) { const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '当前数据目录没有本工具生成的备份。'; root.append(empty); }
+    const labels = { applied: '已修复，可还原', restored: '已还原', prepared: '操作中断或状态未确认', 'rolled-back': '修复已回滚', 'needs-attention': '需要人工处理', invalid: '清单损坏', copying: '全量备份未完成', completed: '全量备份完成', failed: '全量备份失败，请勿用于恢复' };
+    list.forEach((backup) => {
+      const row = document.createElement('div'); row.className = 'backup-row';
+      const full = backup.kind === 'full';
+      const text = document.createElement('span'); text.textContent = `${backup.createdAt ? new Date(backup.createdAt).toLocaleString('zh-CN') : '未知时间'} · ${full ? '全量备份 · ' + backup.count + ' 个会话文件' : '修复备份 · ' + backup.count + ' 条'} · ${labels[backup.status] || backup.status}`;
+      if (full) {
+        text.textContent += ' · ' + (backup.bytes / (1024 * 1024)).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' MB';
+        const open = document.createElement('button'); open.className = 'small'; open.textContent = '打开此备份';
+        open.addEventListener('click', () => work(async () => { await call('openBackup', backup.id); message('已打开全量备份目录。'); }, '正在打开备份…'));
+        row.append(text, open); root.append(row); return;
+      }
+      const restore = document.createElement('button'); restore.className = 'small'; restore.textContent = '撤销此修复'; restore.disabled = backup.status !== 'applied';
+      restore.addEventListener('click', () => work(async () => {
+        const result = await call('restore', backup.id);
+        if (result.canceled) { message('已取消还原。'); return; }
+        invalidatePlan(); records = []; selected.clear(); renderList();
+        el('history-view').replaceChildren(); await backups();
+        message(`已撤销 ${result.count} 条记录的对应修复。请重新扫描，并重启 Codex 查看结果。`);
+      }, '正在还原备份…'));
+      row.append(text, restore); root.append(row);
+    });
+  }
+
+  el('tab-history').addEventListener('click', async () => {
+    if (!initialized) {
+      try { const info = await call('info'); el('history-home').textContent = info.home; initialized = true; }
+      catch (error) { message(error.message, true); }
+    }
+  });
+  el('history-scan').addEventListener('click', () => work(scan, '正在只读扫描会话与索引…'));
+  el('history-database').addEventListener('click', () => work(async () => {
+    const result = await call('chooseDatabase');
+    if (!result) { message('已取消选择状态库。'); return; }
+    el('history-watch').checked = false;
+    await scan();
+  }, '正在选择状态库…'));
+  el('history-source').addEventListener('click', () => work(async () => {
+    const result = await call('chooseHome');
+    if (!result) { message('已取消选择目录。'); return; }
+    el('history-home').textContent = result.home; el('history-provider').textContent = '供应商：待扫描'; el('history-watch').checked = false;
+    records = []; selected.clear(); invalidatePlan(); renderList(); el('history-view').replaceChildren();
+    el('history-diagnostics').hidden = true; el('history-backup-list').replaceChildren();
+    message('已更换数据目录。请点击扫描；切换监测已关闭。');
+  }, '正在选择数据目录…'));
+  ['history-search', 'history-filter'].forEach((id) => el(id).addEventListener(id === 'history-search' ? 'input' : 'change', () => { shown = PAGE_SIZE; renderList(); }));
+  el('history-select-all').addEventListener('change', () => {
+    const visible = filtered();
+    if (el('history-select-all').checked) {
+      for (const item of visible) { if (selected.size >= MAX_SELECTED) break; selected.add(item.key); }
+      if (visible.length > MAX_SELECTED) message('当前结果超过 200 条，只选中前 200 条。');
+    } else visible.forEach((item) => selected.delete(item.key));
+    invalidatePlan(); renderList();
+  });
+  el('history-unarchive').addEventListener('change', invalidatePlan);
+  el('history-preview').addEventListener('click', () => work(async () => {
+    invalidatePlan();
+    plan = await call('preview', [...selected], el('history-unarchive').checked);
+    if (!plan.token) { invalidatePlan(); message('选中的记录没有需要修复的字段，未执行任何写入。'); return; }
+    const list = el('history-plan-items'); list.replaceChildren();
+    plan.entries.forEach((entry) => {
+      const item = document.createElement('li'); item.textContent = entry.title + '：' + entry.actions.join('；') +
+        '\n供应商：' + entry.beforeProvider + ' → ' + entry.targetProvider + '\n文件：' + entry.from +
+        (entry.to !== entry.from ? ' → ' + entry.to : '');
+      list.append(item);
+    });
+    el('history-plan').hidden = false;
+    message(`预览完成，目标供应商 ${plan.provider}。尚未修改文件；执行前请退出 Codex 与相关 CLI。`);
+  }, '正在验证选中记录并生成修复预览…'));
+  el('history-apply').addEventListener('click', () => work(async () => {
+    if (!plan) throw new Error('请先生成修复预览。');
+    const result = await call('apply', plan.token);
+    if (result.canceled) { message('已取消修复。'); return; }
+    invalidatePlan(); records = []; selected.clear(); renderList(); el('history-view').replaceChildren(); await backups();
+    message(result.warning || `修复已完成，备份 ID：${result.backupId}。请重新扫描，并重启 Codex 查看结果。`, Boolean(result.warning));
+  }, '正在备份并修复选中记录…'));
+  el('history-export').addEventListener('click', () => work(async () => {
+    const result = await call('export', [...selected]);
+    message(result.canceled ? '已取消导出。' : 'Markdown 已导出到：' + result.file);
+  }, '正在整理选中记录…'));
+  el('history-backups').addEventListener('click', () => work(async () => { await backups(); message('已读取当前数据目录的备份。'); }, '正在读取备份列表…'));
+  el('history-backup-all').addEventListener('click', () => work(async () => {
+    let result;
+    try {
+      result = await call('backupAll');
+    } catch (error) {
+      // 即使目录复制失败，也展示未完成状态；列表读取失败不能掩盖原始备份错误。
+      let detail = '';
+      try { await backups(); } catch (listError) { detail = '；备份列表读取失败：' + listError.message; }
+      throw new Error(error.message + detail);
+    }
+    let detail = '';
+    try { await backups(); } catch (listError) { detail = '；备份列表刷新失败：' + listError.message; }
+    message(`全量备份完成：${result.count} 个会话文件，共 ${result.files} 个文件，${(result.bytes / (1024 * 1024)).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} MB。保存位置：${result.directory}${detail}`);
+  }, '正在备份全部聊天…'));
+  window.historyApp.onBackupProgress((progress) => {
+    if (busy) message(progress.verifying ? '全部文件已复制，正在核对源数据是否变化…' : `正在备份全部聊天：${progress.completed} / ${progress.total} 个文件…`);
+  });
+  el('history-backup-folder').addEventListener('click', () => work(async () => { await call('openBackups'); message('已打开备份目录。'); }, '正在打开备份目录…'));
+  el('history-watch').addEventListener('change', () => work(async () => {
+    try { const result = await call('watch', el('history-watch').checked); message(result.watching ? '切换监测已开启，仅提醒，不自动修改历史。' : '切换监测已关闭。'); }
+    catch (error) { el('history-watch').checked = false; throw error; }
+  }, '正在更新切换监测…'));
+  window.historyApp.onNotice((notice) => {
+    if (notice.report) renderScan(notice.report);
+    invalidatePlan();
+    const banner = el('switch-notice'); banner.hidden = false; banner.textContent = notice.error || notice.message;
+    if (notice.error) el('history-watch').checked = false;
+  });
+})();
