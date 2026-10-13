@@ -192,6 +192,26 @@ function messageText(payload) {
     .map((part) => part.text || '').join('\n');
 }
 
+/** 搜索、浏览和导出共用可见消息口径；推理与工具输出不作为正文。 */
+function visibleMessage(record) {
+  const payload = record.payload || {};
+  let role, text, format;
+  if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(payload.type)) {
+    role = payload.type === 'user_message' ? 'user' : 'assistant';
+    text = typeof payload.message === 'string' ? payload.message : '';
+    format = 'event';
+  } else if (record.type === 'response_item' && payload.type === 'message' &&
+      ['user', 'assistant'].includes(payload.role) && payload.channel !== 'analysis') {
+    role = payload.role; text = messageText(payload); format = 'response';
+  } else if (record.type === 'event_msg' && payload.type === 'item_completed' &&
+      ['UserMessage', 'AgentMessage'].includes(payload.item?.type) && payload.item.channel !== 'analysis') {
+    role = payload.item.type === 'UserMessage' ? 'user' : 'assistant';
+    text = typeof payload.item.text === 'string' ? payload.item.text : messageText(payload.item);
+    format = 'item';
+  }
+  return role && text ? { role, text, timestamp: record.timestamp || '', format } : null;
+}
+
 class HistoryService {
   constructor(backupRoot, notify) {
     this.home = defaultHome();
@@ -211,6 +231,7 @@ class HistoryService {
     if (!(await fsp.stat(resolved)).isDirectory()) throw new Error('请选择 Codex 数据文件夹。');
     this.stopWatch();
     this.home = resolved;
+    this.fullRestorePlan = null;
     this.records.clear();
     this.plan = null;
     this.scanContext = null;
@@ -300,8 +321,7 @@ class HistoryService {
             const parsed = await readRecords(file, (record, line) => {
               if (line === 1 && record.type === 'session_meta') meta = record.payload;
               if (!turn && record.type === 'turn_context') turn = record.payload;
-              if (!firstUser && record.type === 'event_msg' && record.payload?.type === 'user_message') firstUser = record.payload.message || '';
-              if (!firstUser && record.type === 'response_item' && record.payload?.role === 'user') firstUser = messageText(record.payload);
+              if (!firstUser) { const message = visibleMessage(record); if (message?.role === 'user') firstUser = message.text; }
             }, SCAN_LINE_LIMIT);
             if (!meta?.id || typeof meta.id !== 'string') throw new Error('没有有效的 session_meta 首行。');
             const row = rows.get(meta.id) || null;
@@ -348,33 +368,29 @@ class HistoryService {
     });
   }
 
-  /** 独立读取可见消息；优先使用事件消息，避免同一消息的双重存储造成重复。 */
+  /** 按日志顺序读取混合格式；只合并同角色、同文字、同时刻的跨格式镜像。 */
   async read(key, forExport = false) {
     const [item] = this.selected([key]);
-    await regularFile(item.file, this.home);
-    const events = [];
-    const responses = [];
-    const lengths = { events: 0, responses: 0 };
-    const limits = { events: false, responses: false };
+    const before = await regularFile(item.file, this.home);
+    const messages = [], seen = new Map();
+    let length = 0, truncated = false;
     const parsed = await readRecords(item.file, (record) => {
-      const payload = record.payload || {};
-      let role = null;
-      let text = '';
-      let destination;
-      if (record.type === 'event_msg' && ['user_message', 'agent_message'].includes(payload.type)) {
-        role = payload.type === 'user_message' ? 'user' : 'assistant'; text = payload.message || ''; destination = events;
-      } else if (record.type === 'response_item' && payload.type === 'message' && ['user', 'assistant'].includes(payload.role)) {
-        role = payload.role; text = messageText(payload); destination = responses;
-      }
-      if (!role || !text) return;
-      const channel = destination === events ? 'events' : 'responses';
-      lengths[channel] += text.length;
-      if (lengths[channel] > MAX_VIEW_CHARS) { limits[channel] = true; return; }
-      destination.push({ role, text, timestamp: record.timestamp || '' });
+      const message = visibleMessage(record);
+      if (!message || truncated) return;
+      const key = digest(json([message.role, message.text, message.timestamp]));
+      if (message.timestamp && seen.has(key) && seen.get(key) !== message.format) return;
+      length += message.text.length;
+      if (length > MAX_VIEW_CHARS) { truncated = true; return; }
+      seen.set(key, message.format);
+      const { role, text, timestamp } = message;
+      messages.push({ role, text, timestamp });
     });
-    const truncated = lengths.events ? limits.events : limits.responses;
+    const after = await regularFile(item.file, this.home);
+    if (before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || before.ino !== after.ino) {
+      throw new Error('读取期间会话发生变化，请稍后重新打开。');
+    }
     if (forExport && truncated) throw new Error('文本超过 4 MB，已停止导出，避免把截断内容当成完整备份。原始 JSONL 仍保留。');
-    return { title: item.title, id: item.id, messages: lengths.events ? events : responses,
+    return { title: item.title, id: item.id, messages,
       warnings: [...(parsed.errors ? ['存在 ' + parsed.errors + ' 条损坏记录，未修改原文件。'] : []),
         ...(truncated ? ['预览文字超过 4 MB，后续内容未显示。'] : [])] };
   }
@@ -521,8 +537,8 @@ class HistoryService {
   }
 
   /** 独立全量备份只写新目录；SQLite 使用官方备份 API，把已提交 WAL 合入快照。 */
-  async backupAll(progress = () => {}) {
-    return this.exclusive(async () => {
+  async backupAll(progress = () => {}, alreadyExclusive = false) {
+    const action = async () => {
       this.home = await fsp.realpath(this.home);
       const inside = path.relative(this.home, path.resolve(this.backupRoot));
       if (!inside || (inside !== '..' && !inside.startsWith('..' + path.sep) && !path.isAbsolute(inside))) {
@@ -592,7 +608,8 @@ class HistoryService {
         catch (saveError) { detail = '；备份状态保存失败：' + saveError.message; }
         throw new Error('全量备份未完成：' + error.message + detail + '。部分文件保留在：' + directory);
       }
-    });
+    };
+    return alreadyExclusive ? action() : this.exclusive(action);
   }
 
   /** 仅允许打开当前数据源的 UUID 备份目录，不接受来自页面的任意文件路径。 */
@@ -786,6 +803,14 @@ class HistoryService {
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
+  search(query) { return this.exclusive(() => require('./history-tools').searchHistory(this, query)); }
+
+  storage() { return this.exclusive(() => require('./history-tools').storageReport(this)); }
+
+  previewFullRestore(id) { return this.exclusive(() => require('./full-restore').previewFullRestore(this, id)); }
+
+  applyFullRestore(token) { return this.exclusive(() => require('./full-restore').applyFullRestore(this, token)); }
+
   /** 条件还原只撤销本次涉及的行及索引，不用整库快照覆盖后续新增聊天。 */
   async restore(id) {
     return this.exclusive(async () => {
@@ -942,4 +967,4 @@ class HistoryService {
   }
 }
 
-module.exports = { HistoryService, readRecords, sessionFiles };
+module.exports = { HistoryService, readRecords, sessionFiles, regularFile, safeDestination, fileHash, openDatabase, messageText, visibleMessage };

@@ -1,7 +1,7 @@
 'use strict';
 
 /** 桌面入口：窗口 → 固定 IPC → 共用查询模块；凭据只留在主进程内存。 */
-const { app, BrowserWindow, ipcMain, shell, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, Notification } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const CORE_PATH = app.isPackaged
@@ -10,6 +10,7 @@ const CORE_PATH = app.isPackaged
 const { queryQuota } = require(CORE_PATH);
 const { HistoryService } = require('./history-service');
 const { createSpeedScanner } = require('./speed-service');
+const { MonitorService } = require('./monitor-service');
 const scanSpeed = createSpeedScanner();
 const fs = require('node:fs').promises;
 const PAGE_PATH = path.join(__dirname, 'ui', 'index.html');
@@ -18,6 +19,16 @@ const USAGE_URL = 'https://chatgpt.com/codex/cloud/settings/analytics#usage';
 let mainWindow = null;
 let pendingQuery = null;
 let history = null;
+let monitor = null;
+let monitorLoadError = null;
+let tray = null;
+let refreshTimer = null;
+let reminderTimer = null;
+let quitting = false;
+let generation = 0;
+const MINUTE_MS = 60000;
+const REMINDER_INTERVAL_MS = 60 * MINUTE_MS;
+const NOTIFICATION_TIMEOUT_MS = 10000;
 const MAX_EXPORT_CHARS = 20 * 1024 * 1024;
 
 /** 固定 IPC 包装：历史错误作为结构化结果返回，不让页面依赖 Electron 异常前缀。 */
@@ -52,7 +63,21 @@ function registerHistory() {
     return result.canceled ? null : history.setHome(result.filePaths[0]);
   });
   historyHandler('scan', () => history.scan());
-  historyHandler('speed', (options) => history.exclusive(() => scanSpeed(history.home, options)));
+  historyHandler('speed', (options) => history.exclusive(() => scanSpeed(history.home, { days: options?.days })));
+  historyHandler('usage', (options) => history.exclusive(() => scanSpeed(history.home, { days: options?.days, metric: 'usage' })));
+  historyHandler('search', (query) => history.search(query));
+  historyHandler('storage', () => history.storage());
+  historyHandler('preview-full-restore', (id) => history.previewFullRestore(id));
+  historyHandler('apply-full-restore', async (token) => {
+    const answer = await dialog.showMessageBox(mainWindow, {
+      type: 'warning', title: '恢复全量聊天备份', buttons: ['取消', '已退出 Codex，恢复到备份时间点'],
+      defaultId: 0, cancelId: 0, noLink: true,
+      message: '请先退出使用该数据目录的全部 Codex 桌面、CLI 和 IDE 会话。',
+      detail: '恢复前会另存当前资料，备份之后的会话与索引移入安全记录。仅恢复当前原始数据目录，不支持跨机器或跨版本迁移；不恢复登录凭据、配置或项目文件。',
+    });
+    if (answer.response !== 1) return { canceled: true };
+    return history.applyFullRestore(token);
+  });
   historyHandler('choose-database', async () => {
     const result = await dialog.showOpenDialog(mainWindow, { title: '选择当前 Codex 使用的状态数据库',
       defaultPath: history.home, properties: ['openFile'], filters: [{ name: 'SQLite 状态库', extensions: ['sqlite'] }] });
@@ -113,11 +138,11 @@ function checkSender(event) {
   }
 }
 
-/** 窗口关闭后直接退出；重复启动只激活现有窗口，避免多份后台查询。 */
+/** 托盘模式关闭时隐藏窗口；重复启动只激活现有窗口。 */
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1080, height: 800, minWidth: 700, minHeight: 600,
-    title: 'Codex 额度查询', backgroundColor: '#111715', show: false,
+    title: 'Codex 额度查询', backgroundColor: '#f5f7f9', show: false,
     icon: path.join(__dirname, 'assets', 'icon.png'),
     autoHideMenuBar: true,
     webPreferences: {
@@ -132,11 +157,80 @@ function createWindow() {
   mainWindow.webContents.session.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   mainWindow.webContents.session.setPermissionCheckHandler(() => false);
   mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow.on('close', (event) => { if (tray && !quitting) { event.preventDefault(); mainWindow.hide(); } });
   mainWindow.on('closed', () => { mainWindow = null; });
   mainWindow.loadFile(PAGE_PATH).catch((error) => {
     dialog.showErrorBox('窗口加载失败', error.message);
     app.quit();
   });
+}
+
+/** 手动和定时刷新合并查询，通知只依据成功的实际响应。 */
+function refreshQuota() {
+  if (!pendingQuery) {
+    const requestedGeneration = generation;
+    pendingQuery = queryQuota({ includeFeatures: true })
+      .then(async (data) => {
+        const result = { ...data, fetchedAt: Date.now() };
+        if (requestedGeneration === generation) {
+          try { await monitor.observe(result); }
+          catch (error) { result.monitor_error = '通知或监控检查点保存失败：' + error.message; }
+        }
+        if (tray) {
+          const windows = result.usage?.rate_limit;
+          const values = [windows?.primary_window, windows?.secondary_window].filter((win) => Number.isFinite(win?.used_percent)).map((win) => Math.max(0, Math.min(100, 100 - win.used_percent)));
+          tray.setToolTip(result.usage_error ? 'Codex 额度查询失败' : values.length ? 'Codex 剩余额度 ' + Math.min(...values).toFixed(0) + '%' : 'Codex 未提供百分比窗口');
+        }
+        return result;
+      })
+      .catch((error) => ({ usage_error: error.message }))
+      .then((result) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update', result);
+        return result;
+      })
+      .finally(() => { pendingQuery = null; });
+  }
+  return pendingQuery;
+}
+
+function showWindow() {
+  if (!mainWindow) createWindow();
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show(); mainWindow.focus();
+}
+
+async function checkBackupReminder() {
+  if (!monitor.settings.backupReminder || history.busy) return;
+  try {
+    const latest = (await history.backups()).find((item) => item.kind === 'full' && item.status === 'completed');
+    await monitor.remindBackup(history.home, latest);
+  } catch (error) {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:monitor-notice', '备份提醒检查失败：' + error.message);
+  }
+}
+
+function configureMonitor() {
+  generation++;
+  clearInterval(refreshTimer); clearInterval(reminderTimer);
+  const settings = monitor.settings;
+  if (settings.tray && !tray) {
+    tray = new Tray(path.join(__dirname, 'assets', 'icon.png'));
+    tray.setToolTip('Codex 额度查询');
+    tray.setContextMenu(Menu.buildFromTemplate([
+      { label: '打开额度查询', click: showWindow },
+      { label: '刷新额度', click: () => { void refreshQuota(); } },
+      { type: 'separator' }, { label: '退出', click: () => { quitting = true; app.quit(); } },
+    ]));
+    tray.on('double-click', showWindow);
+  } else if (!settings.tray && tray) { tray.destroy(); tray = null; showWindow(); }
+  if (settings.autoRefresh) {
+    refreshTimer = setInterval(() => { void refreshQuota(); }, settings.intervalMinutes * MINUTE_MS);
+    void refreshQuota();
+  }
+  if (settings.backupReminder) {
+    reminderTimer = setInterval(() => { void checkBackupReminder(); }, REMINDER_INTERVAL_MS);
+    void checkBackupReminder();
+  }
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -149,17 +243,27 @@ if (!app.requestSingleInstanceLock()) {
       mainWindow.focus();
     }
   });
-  app.whenReady().then(() => {
+  app.whenReady().then(async () => {
+    monitor = new MonitorService(path.join(app.getPath('userData'), 'monitor-settings.json'), async (title, body) => {
+      if (!Notification.isSupported()) throw new Error('当前系统不支持桌面通知');
+      const notification = new Notification({ title, body, icon: path.join(__dirname, 'assets', 'icon.png') });
+      notification.on('click', showWindow);
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => { notification.close(); reject(new Error('系统通知未确认发送，请检查系统通知设置')); }, NOTIFICATION_TIMEOUT_MS);
+        notification.once('show', () => { clearTimeout(timer); resolve(); });
+        notification.once('failed', (_event, error) => { clearTimeout(timer); reject(new Error('系统通知发送失败：' + error)); });
+        try { notification.show(); } catch (error) { clearTimeout(timer); reject(error); }
+      });
+    });
+    try { await monitor.load(); } catch (error) { monitorLoadError = error.message; }
+    ipcMain.handle('quota:settings', (event) => { checkSender(event); return { settings: monitor.settings, error: monitorLoadError }; });
+    ipcMain.handle('quota:save-settings', async (event, settings) => {
+      checkSender(event);
+      const saved = await monitor.update(settings); monitorLoadError = null; configureMonitor(); return saved;
+    });
     ipcMain.handle('quota:refresh', (event) => {
       checkSender(event);
-      // 并发刷新共用一次查询；错误明确返回，刷新后不沿用旧账号数据。
-      if (!pendingQuery) {
-        pendingQuery = queryQuota()
-          .then((data) => ({ ...data, fetchedAt: Date.now() }))
-          .catch((error) => ({ usage_error: error.message }))
-          .finally(() => { pendingQuery = null; });
-      }
-      return pendingQuery;
+      return refreshQuota();
     });
     ipcMain.handle('quota:open-usage', (event) => {
       checkSender(event);
@@ -167,10 +271,11 @@ if (!app.requestSingleInstanceLock()) {
     });
     registerHistory();
     createWindow();
+    configureMonitor();
   }).catch((error) => {
     dialog.showErrorBox('启动失败', error.message);
     app.quit();
   });
-  app.on('window-all-closed', () => app.quit());
-  app.on('before-quit', () => history?.stopWatch());
+  app.on('window-all-closed', () => { if (!tray) app.quit(); });
+  app.on('before-quit', () => { quitting = true; clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); });
 }

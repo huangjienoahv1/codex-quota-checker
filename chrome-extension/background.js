@@ -11,7 +11,7 @@ import {
   QUERY_MESSAGE, UPDATE_MESSAGE, SETTINGS_KEY, SETTINGS_MESSAGE,
   REFRESH_INTERVALS, normalizeRefreshSettings,
   fetchAccount, fetchSessionToken, fetchUsage,
-  fetchCredits, applyBadge, validateUsage, validateCredits,
+  fetchCredits, fetchFeatureLimits, applyBadge, validateUsage, validateCredits,
 } from './core.js';
 
 const ALARM_NAME = 'badge-refresh';
@@ -80,7 +80,7 @@ async function refreshBadgeAndCache(selectedId) {
         validateUsage(stored.usage);
         if (stored.credits) validateCredits(stored.credits);
         if (!Number.isFinite(stored.savedAt)) throw new Error('缓存缺少采集时间');
-        snapshot = { ...stored, accounts, cached: true, creditsPending: false };
+        snapshot = { ...stored, accounts, cached: true, creditsPending: false, featuresPending: false };
         await publish(snapshot);
       } catch (err) {
         console.warn('清除无效额度缓存：', err.message);
@@ -98,6 +98,7 @@ async function refreshBadgeAndCache(selectedId) {
       ...scope, accounts, usage, savedAt: Date.now(), credits: null,
       creditsSavedAt: null, creditsPending: true, creditsError: null,
       lastAttemptAt: Date.now(), lastError: null, cached: false,
+      features: null, featuresSavedAt: null, featuresPending: true, featuresError: null,
     };
     // 主数据先进入缓存和界面，卡片网络等待不会阻塞额度展示。
     await saveAndPublish(snapshot);
@@ -106,16 +107,25 @@ async function refreshBadgeAndCache(selectedId) {
       title: 'Codex 额度，更新于 ' + new Date(snapshot.savedAt).toLocaleString('zh-CN'),
     });
 
-    try {
-      snapshot.credits = await fetchCredits(session.accessToken, scope.accountId);
-      snapshot.creditsSavedAt = Date.now();
-    } catch (err) {
-      snapshot.creditsError = err.message;
-      console.warn('重置卡查询失败：', err.message);
-      if (err.authExpired) throw err;
-    }
-    snapshot.creditsPending = false;
-    await saveAndPublish(snapshot);
+    // 两个附加接口独立更新，较慢或失败的一项不阻塞另一项。
+    let extraPublish = Promise.resolve();
+    const extraResults = await Promise.allSettled([
+      ['credits', fetchCredits], ['features', fetchFeatureLimits],
+    ].map(async ([key, fetchData]) => {
+      try {
+        snapshot[key] = await fetchData(session.accessToken, scope.accountId);
+        snapshot[key + 'SavedAt'] = Date.now();
+      } catch (err) {
+        snapshot[key + 'Error'] = err.message;
+        console.warn(key + ' 查询失败：', err.message);
+        if (err.authExpired) throw err;
+      }
+      snapshot[key + 'Pending'] = false;
+      extraPublish = extraPublish.then(() => saveAndPublish({ ...snapshot }));
+      await extraPublish;
+    }));
+    const failedAuth = extraResults.find((item) => item.status === 'rejected');
+    if (failedAuth) throw failedAuth.reason;
     return { ok: true, snapshot };
   } catch (err) {
     const clearContent = !scope || err.authExpired || err.code === ACCOUNT_SELECTION_REQUIRED;
@@ -132,7 +142,7 @@ async function refreshBadgeAndCache(selectedId) {
       await publish({ clearContent: true, accounts: err.accounts || [], error: err.message });
     } else if (snapshot) {
       snapshot = { ...snapshot, cached: true, creditsPending: false,
-        lastError: err.message, lastAttemptAt: Date.now() };
+        featuresPending: false, lastError: err.message, lastAttemptAt: Date.now() };
       await saveAndPublish(snapshot);
     }
     await markBadgeError(err.message);

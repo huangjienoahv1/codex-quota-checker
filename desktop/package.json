@@ -28,7 +28,10 @@
       "package.json",
       "assets/icon.png",
       "history-service.js",
-      "speed-service.js"
+      "speed-service.js",
+      "monitor-service.js",
+      "history-tools.js",
+      "full-restore.js"
     ],
     "extraResources": [
       {

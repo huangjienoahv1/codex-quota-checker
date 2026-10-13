@@ -8,11 +8,15 @@
   let records = [];
   let selected = new Set();
   let plan = null;
+  let fullPlan = null;
+  let bodyMatches = null;
+  let bodyQuery = '';
+  const MAX_HIGHLIGHTS = 1000;
   let busy = false;
   let initialized = false;
   let shown = PAGE_SIZE;
   let viewRevision = 0;
-  const controls = ['history-scan', 'history-source', 'history-database', 'history-watch', 'history-preview', 'history-apply', 'history-export', 'history-backups', 'history-backup-all', 'history-select-all', 'history-unarchive'];
+  const controls = ['history-scan', 'history-source', 'history-database', 'history-watch', 'history-preview', 'history-apply', 'history-export', 'history-backups', 'history-backup-all', 'history-select-all', 'history-unarchive', 'history-body-mode', 'history-body-search', 'history-search', 'history-filter', 'full-restore-apply'];
 
   async function call(name, ...args) {
     const response = await window.historyApp[name](...args);
@@ -26,7 +30,7 @@
     el('history-message').hidden = !text;
   }
 
-  function invalidatePlan() { plan = null; el('history-plan').hidden = true; }
+  function invalidatePlan() { plan = null; fullPlan = null; el('history-plan').hidden = true; el('full-restore-plan').hidden = true; }
 
   /** 操作期间禁用入口并让出渲染时间；错误明确显示，取消不当作成功。 */
   async function work(action, progress) {
@@ -43,7 +47,21 @@
     const term = el('history-search').value.trim().toLocaleLowerCase();
     const filter = el('history-filter').value;
     return records.filter((item) => (filter !== 'issues' || item.issues.length) && (filter !== 'archived' || item.archived) &&
-      (!term || [item.title, item.cwd, item.provider, item.id].some((value) => String(value).toLocaleLowerCase().includes(term))));
+      (el('history-body-mode').checked ? bodyQuery === term && bodyMatches?.has(item.key) :
+        !term || [item.title, item.cwd, item.provider, item.id].some((value) => String(value).toLocaleLowerCase().includes(term))));
+  }
+
+  function highlight(node, text) {
+    const term = el('history-body-mode').checked ? bodyQuery : '';
+    if (!term) { node.textContent = text; return; }
+    const lower = text.toLocaleLowerCase();
+    let offset = 0, count = 0, index;
+    while ((index = lower.indexOf(term, offset)) >= 0 && count < MAX_HIGHLIGHTS) {
+      node.append(document.createTextNode(text.slice(offset, index)));
+      const mark = document.createElement('mark'); mark.textContent = text.slice(index, index + term.length); node.append(mark);
+      offset = index + term.length; count++;
+    }
+    node.append(document.createTextNode(text.slice(offset)));
   }
 
   /** 标题、正文、路径和诊断均使用 textContent，历史文本不能注入 HTML 或脚本。 */
@@ -73,6 +91,10 @@
       const cwd = document.createElement('span'); cwd.className = 'record-cwd'; cwd.textContent = item.cwd || '项目路径未提供';
       const issues = document.createElement('span'); issues.className = 'record-issues'; issues.textContent = item.issues.join(' · ') || '未发现索引或供应商异常';
       button.append(title, meta, cwd, issues);
+      if (el('history-body-mode').checked) for (const snippet of bodyMatches?.get(item.key) || []) {
+        const match = document.createElement('span'); match.className = 'search-snippet';
+        match.append(document.createTextNode(snippet.role + '：')); highlight(match, snippet.text); button.append(match);
+      }
       button.addEventListener('click', () => showRecord(item));
       row.append(check, button); list.append(row);
     });
@@ -97,9 +119,11 @@
       view.messages.forEach((entry) => {
         const article = document.createElement('section'); article.className = 'chat-message ' + entry.role;
         const label = document.createElement('strong'); label.textContent = (entry.role === 'user' ? '用户' : '助手') + (entry.timestamp ? ' · ' + new Date(entry.timestamp).toLocaleString('zh-CN') : '');
-        const text = document.createElement('pre'); text.textContent = entry.text;
+        const text = document.createElement('pre'); highlight(text, entry.text);
         article.append(label, text); root.append(article);
       });
+      const firstMatch = root.querySelector('mark');
+      if (firstMatch) firstMatch.scrollIntoView({ block: 'center' });
       message('已读取选中记录；没有修改原始会话。');
     }, '正在读取记录…');
   }
@@ -112,6 +136,7 @@
   function renderScan(result) {
     invalidatePlan(); viewRevision++;
     el('history-view').replaceChildren();
+    bodyMatches = null; bodyQuery = '';
     records = result.records; selected = new Set(); shown = PAGE_SIZE;
     el('history-home').textContent = result.home;
     el('history-provider').textContent = '当前供应商：' + result.provider;
@@ -132,12 +157,27 @@
     list.forEach((backup) => {
       const row = document.createElement('div'); row.className = 'backup-row';
       const full = backup.kind === 'full';
+      if (backup.kind === 'restore') {
+        const note = document.createElement('span'); note.textContent = '全量恢复安全记录 · ' + backup.createdAt + ' · ' + backup.status;
+        const open = document.createElement('button'); open.className = 'small'; open.textContent = '打开安全记录';
+        open.addEventListener('click', () => work(async () => { await call('openBackup', backup.id); }, '正在打开安全记录…'));
+        row.append(note, open); root.append(row); return;
+      }
       const text = document.createElement('span'); text.textContent = `${backup.createdAt ? new Date(backup.createdAt).toLocaleString('zh-CN') : '未知时间'} · ${full ? '全量备份 · ' + backup.count + ' 个会话文件' : '修复备份 · ' + backup.count + ' 条'} · ${labels[backup.status] || backup.status}`;
       if (full) {
         text.textContent += ' · ' + (backup.bytes / (1024 * 1024)).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' MB';
         const open = document.createElement('button'); open.className = 'small'; open.textContent = '打开此备份';
         open.addEventListener('click', () => work(async () => { await call('openBackup', backup.id); message('已打开全量备份目录。'); }, '正在打开备份…'));
-        row.append(text, open); root.append(row); return;
+        const restoreFull = document.createElement('button'); restoreFull.className = 'small'; restoreFull.textContent = '校验并预览恢复'; restoreFull.disabled = backup.status !== 'completed';
+        restoreFull.addEventListener('click', () => work(async () => {
+          invalidatePlan(); fullPlan = await call('previewFullRestore', backup.id);
+          el('full-restore-summary').textContent = fullPlan.warning + '\n恢复 ' + fullPlan.restoreFiles + ' 个文件，替换 ' + fullPlan.overwrite + ' 个，补回 ' + fullPlan.create + ' 个，另存 ' + fullPlan.remove + ' 个现有文件。';
+          const entries = el('full-restore-entries'); entries.replaceChildren();
+          fullPlan.entries.forEach((entry) => { const li = document.createElement('li'); li.textContent = entry.action + '：' + entry.file; entries.append(li); });
+          if (fullPlan.truncated) { const li = document.createElement('li'); li.textContent = '预览列表只显示前 100 项，执行范围为上面的全部文件数量。'; entries.append(li); }
+          el('full-restore-plan').hidden = false; message('备份校验和预览完成，尚未恢复。预览有效期 10 分钟；执行前请退出所有相关 Codex 会话。');
+        }, '正在校验全部备份文件并生成恢复预览…'));
+        row.append(text, open, restoreFull); root.append(row); return;
       }
       const restore = document.createElement('button'); restore.className = 'small'; restore.textContent = '撤销此修复'; restore.disabled = backup.status !== 'applied';
       restore.addEventListener('click', () => work(async () => {
@@ -168,11 +208,28 @@
     const result = await call('chooseHome');
     if (!result) { message('已取消选择目录。'); return; }
     el('history-home').textContent = result.home; el('history-provider').textContent = '供应商：待扫描'; el('history-watch').checked = false;
-    records = []; selected.clear(); invalidatePlan(); renderList(); el('history-view').replaceChildren();
+    records = []; bodyMatches = null; bodyQuery = ''; selected.clear(); invalidatePlan(); renderList(); el('history-view').replaceChildren();
     el('history-diagnostics').hidden = true; el('history-backup-list').replaceChildren();
     message('已更换数据目录。请点击扫描；切换监测已关闭。');
   }, '正在选择数据目录…'));
-  ['history-search', 'history-filter'].forEach((id) => el(id).addEventListener(id === 'history-search' ? 'input' : 'change', () => { shown = PAGE_SIZE; renderList(); }));
+  el('history-search').addEventListener('input', () => { bodyMatches = null; bodyQuery = ''; shown = PAGE_SIZE; renderList(); });
+  el('history-filter').addEventListener('change', () => { shown = PAGE_SIZE; renderList(); });
+  el('history-body-mode').addEventListener('change', () => { bodyMatches = null; bodyQuery = ''; shown = PAGE_SIZE; renderList(); message(el('history-body-mode').checked ? '输入关键词后点击搜索正文。' : '已切换为标题与元数据搜索。'); });
+  el('history-body-search').addEventListener('click', () => work(async () => {
+    bodyMatches = null; bodyQuery = ''; el('history-body-mode').checked = true; renderList();
+    const report = await call('search', el('history-search').value);
+    bodyMatches = new Map(report.matches.map((match) => [match.key, match.snippets])); bodyQuery = report.query.toLocaleLowerCase(); shown = PAGE_SIZE;
+    renderList(); message('正文搜索完成：' + report.matches.length + ' 个会话命中，读取 ' + report.scanned + ' / ' + report.total + ' 个文件。' +
+      (report.limited ? '结果不完整（最多 2000 个文件、512 MB、200 个命中），未命中不代表不存在。' : '') + report.warnings.join('；'));
+  }, '正在只读搜索聊天正文…'));
+  el('full-restore-apply').addEventListener('click', () => work(async () => {
+    if (!fullPlan) throw new Error('请先生成全量恢复预览。');
+    const result = await call('applyFullRestore', fullPlan.token);
+    if (result.canceled) { message('已取消全量恢复。'); return; }
+    invalidatePlan(); records = []; selected.clear(); bodyMatches = null; bodyQuery = ''; renderList(); el('history-view').replaceChildren();
+    el('history-watch').checked = false; await backups();
+    message('已恢复 ' + result.files + ' 个文件。恢复前安全记录：' + result.directory + '。请重新扫描并重启 Codex 核对。' + result.warnings.join('；'), Boolean(result.warnings.length));
+  }, '正在另存当前资料并恢复到备份时间点…'));
   el('history-select-all').addEventListener('change', () => {
     const visible = filtered();
     if (el('history-select-all').checked) {

@@ -19,7 +19,7 @@ import {
   UPDATE_MESSAGE,
   SETTINGS_KEY, SETTINGS_MESSAGE, REFRESH_INTERVALS, normalizeRefreshSettings,
   PLAN_TYPE_NAMES,
-  clampPercent,
+  clampPercent, quotaWindowLabel,
   formatDuration,
   formatUnix,
 } from './core.js';
@@ -41,12 +41,15 @@ let viewState = null;
 /** 渲染单个限额窗口：主口径为「剩余」，进度条长度表示剩余量 */
 function renderWindow(prefix, win) {
   const pctEl = document.getElementById(`pct-${prefix}`);
+  if (prefix === 'primary' || prefix === 'secondary') {
+    pctEl.closest('.window').querySelector('.row1 > span').textContent = quotaWindowLabel(win, prefix === 'primary' ? '短期窗口' : '长期窗口');
+  }
   const usedEl = document.getElementById(`used-${prefix}`);
   const fillEl = document.getElementById(`fill-${prefix}`);
   const resetEl = document.getElementById(`reset-${prefix}`);
 
   if (!win || !Number.isFinite(win.used_percent)) {
-    pctEl.textContent = '无数据';
+    pctEl.textContent = win == null ? '接口未提供' : '数据异常';
     usedEl.textContent = '';
     fillEl.style.width = '0';
     resetEl.textContent = '';
@@ -179,6 +182,27 @@ function renderCredits(usage, creditsData, creditsError) {
   sectionEl.hidden = false;
 }
 
+/** 次数配额没有总量，不推算百分比；缺失、失败和缓存均明确展示。 */
+function renderFeatureLimits(snapshot) {
+  const status = document.getElementById('feature-status');
+  const list = document.getElementById('feature-rows');
+  list.replaceChildren();
+  status.textContent = snapshot.featuresPending ? '查询中…' : snapshot.featuresError
+    ? '获取失败：' + snapshot.featuresError : snapshot.featuresSavedAt
+    ? `更新于 ${formatUnix(snapshot.featuresSavedAt)}${snapshot.cached ? '（缓存）' : ''}${Date.now() - snapshot.featuresSavedAt > CACHE_MAX_AGE_MS || snapshot.lastError ? '（过期数据，请刷新）' : ''}` : '尚未获取，请刷新';
+  for (const feature of snapshot.features || []) {
+    const row = document.createElement('div'); row.className = 'window';
+    const label = document.createElement('div');
+    label.textContent = `${feature.label}：${feature.remaining === null ? '接口未提供剩余次数' : '剩余 ' + feature.remaining + ' 次'}`;
+    const reset = document.createElement('div'); reset.className = 'reset';
+    reset.textContent = feature.resetAt === null ? '重置时间未提供' : '';
+    row.append(label, reset);
+    if (feature.error) { const warning = document.createElement('div'); warning.className = 'warn'; warning.textContent = feature.error; row.append(warning); }
+    if (Number.isFinite(feature.resetAt)) viewState.features.push({ el: reset, time: feature.resetAt });
+    list.append(row);
+  }
+}
+
 /** 每秒刷新一次：窗口重置倒计时 + 每张重置卡的到期倒计时 */
 function updateCountdowns() {
   if (!viewState) {
@@ -198,6 +222,10 @@ function updateCountdowns() {
       remainMs > 0
         ? `剩余 ${formatDuration(remainMs)}（${formatUnix(resetAtMs)} 重置）`
         : '已到重置时间，点击刷新查看最新额度';
+  }
+  for (const feature of viewState.features) {
+    const ms = feature.time - Date.now();
+    feature.el.textContent = ms > 0 ? `${formatUnix(feature.time)} 重置（${formatDuration(ms)}后）` : '已到重置时间，点击刷新确认';
   }
   for (const card of viewState.cards) {
     if (Number.isNaN(card.expiresAtMs)) {
@@ -219,7 +247,7 @@ function updateCountdowns() {
 function renderQuota(snapshot) {
   const { usage: data, credits: creditsData, cached, savedAt } = snapshot;
   const creditsError = snapshot.creditsError ? { message: snapshot.creditsError } : null;
-  viewState = { windows: {}, cards: [], savedAt };
+  viewState = { windows: {}, cards: [], features: [], savedAt };
   const rl = data.rate_limit || {};
 
   document.getElementById('plan').textContent = PLAN_TYPE_NAMES[data.plan_type] || data.plan_type || '未知计划';
@@ -229,7 +257,7 @@ function renderQuota(snapshot) {
     .filter((win) => win && Number.isFinite(win.used_percent))
     .map((win) => 100 - clampPercent(win.used_percent));
   document.getElementById('summary').textContent =
-    remainings.length > 0 ? `剩余用量 ${Math.min(...remainings).toFixed(0)}%` : '';
+    remainings.length > 0 ? `剩余用量 ${Math.min(...remainings).toFixed(0)}%` : '接口未提供百分比窗口';
 
   document.getElementById('email').textContent = data.email || '';
   const stale = Date.now() - savedAt > CACHE_MAX_AGE_MS || snapshot.lastError;
@@ -279,6 +307,7 @@ function renderQuota(snapshot) {
     balanceEl.hidden = true;
   }
 
+  renderFeatureLimits(snapshot);
   renderCredits(data, creditsData, creditsError);
   if (snapshot.creditsPending) {
     document.getElementById('credits').hidden = false;

@@ -21,6 +21,33 @@
 export const SESSION_URL = 'https://chatgpt.com/api/auth/session';
 /** Codex CLI / 网页端共用的内部限额接口 */
 export const USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
+/** ChatGPT 功能额度元数据接口 */
+export const FEATURES_URL = 'https://chatgpt.com/backend-api/conversation/init';
+export const FEATURE_NAMES = { deep_research: '深度研究', image_gen: '图片生成' };
+
+/** 仅解析所需功能；缺失不当成零，坏字段逐项提示并保留其他有效数据。 */
+export function normalizeFeatureLimits(data) {
+  if (!data || !Array.isArray(data.limits_progress)) {
+    throw new Error('ChatGPT 功能额度结构未识别：缺少 limits_progress 数组。');
+  }
+  return Object.entries(FEATURE_NAMES).map(([feature_name, label]) => {
+    const entries = data.limits_progress.filter((item) => item?.feature_name === feature_name);
+    const row = { feature_name, label, remaining: null, resetAt: null, error: null };
+    if (!entries.length) return row;
+    if (entries.length > 1) return { ...row, error: '接口返回重复功能额度，无法确认。' };
+    const item = entries[0];
+    if (Number.isInteger(item.remaining) && item.remaining >= 0) row.remaining = item.remaining;
+    else row.error = '剩余次数字段无效。';
+    if (item.reset_after != null) {
+      const valid = typeof item.reset_after === 'string' && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(item.reset_after);
+      const time = valid ? Date.parse(item.reset_after) : NaN;
+      if (Number.isFinite(time)) row.resetAt = time;
+      else row.error = [row.error, '重置时间字段无效。'].filter(Boolean).join(' ');
+    }
+    return row;
+  });
+}
+
 /** Codex 内部重置卡明细接口：返回每张重置卡的状态与到期时间 */
 export const CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits';
 /** 网页端获取当前账户信息的接口，用于拿到 chatgpt-account-id */
@@ -53,11 +80,22 @@ export const CACHE_MAX_AGE_MS = REFRESH_PERIOD_MINUTES * 60 * 1000;
 export const MSG_USAGE_SCHEMA = '限额接口返回结构未识别：没有有效用量窗口，请用 --json 或官方用量页核对。';
 export const MSG_CREDITS_SCHEMA = '重置卡接口返回结构未识别：无法确认卡片数量与到期时间。';
 
+/** 窗口名称仅取接口实际时长；字段缺失时不猜套餐规则。 */
+export function quotaWindowLabel(win, fallback) {
+  const seconds = win?.limit_window_seconds;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return fallback;
+  const day = 86400, hour = 3600, minute = 60;
+  const duration = seconds % day === 0 ? (seconds / day === 7 ? '每周' : seconds / day + ' 天') :
+    seconds % hour === 0 ? seconds / hour + ' 小时' : seconds % minute === 0 ? seconds / minute + ' 分钟' : seconds + ' 秒';
+  return duration + '窗口';
+}
+
 /** 校验用量结构，拒绝将损坏响应保存为一次成功查询。 */
 export function validateUsage(data) {
   const rl = data && data.rate_limit;
   const windows = rl ? [rl.primary_window, rl.secondary_window] : [];
-  if (!windows.some((win) => win && Number.isFinite(win.used_percent)) ||
+  const missingWindows = windows.every((win) => win == null) && typeof rl?.allowed === 'boolean' && typeof rl?.limit_reached === 'boolean';
+  if ((!missingWindows && !windows.some((win) => win && Number.isFinite(win.used_percent))) ||
       windows.some((win) => win != null && !Number.isFinite(win.used_percent))) {
     throw new Error(MSG_USAGE_SCHEMA);
   }
@@ -244,9 +282,20 @@ export function computeBadge(usage) {
 export async function applyBadge(usage) {
   const badge = computeBadge(usage);
   if (!badge) {
+    await chrome.action.setBadgeText({ text: '—' });
+    await chrome.action.setBadgeBackgroundColor({ color: '#5f6368' });
+    await chrome.action.setBadgeTextColor({ color: '#ffffff' });
     return;
   }
   await chrome.action.setBadgeText({ text: badge.text });
   await chrome.action.setBadgeBackgroundColor({ color: badge.backgroundColor });
   await chrome.action.setBadgeTextColor({ color: badge.textColor });
+}
+
+/** 获取 ChatGPT 功能额度；初始化元数据，不发送生成请求。 */
+export async function fetchFeatureLimits(token, accountId) {
+  const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'chatgpt-account-id': accountId };
+  const data = await requestJson(FEATURES_URL, { credentials: 'include', headers, method: 'POST', body: JSON.stringify({ conversation_id: null, gizmo_id: null, requested_default_model: null, timezone_offset_min: new Date().getTimezoneOffset() }) }, 'ChatGPT 功能额度接口');
+  if (data.account_id && data.account_id !== accountId) throw new Error('功能额度返回的账户与所选账户不一致。');
+  return normalizeFeatureLimits(data);
 }

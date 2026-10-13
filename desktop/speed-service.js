@@ -36,6 +36,7 @@ function createAnalyzer(since = 0) {
   let createdAt = 0;
   let sessionId = '';
   let executionId = '';
+  let project = UNKNOWN;
   let source = UNKNOWN;
   let turnId = '';
   let continuity = 0;
@@ -48,6 +49,9 @@ function createAnalyzer(since = 0) {
   const responses = new Map();
   const pendingCalls = new Set();
   const samples = [];
+  const usageSamples = [];
+  let usageSkipped = 0;
+  let overflow = false;
   const reset = () => { boundary = NaN; request = null; pendingCalls.clear(); };
 
   function observeOutput(time, callId = null) {
@@ -70,8 +74,25 @@ function createAnalyzer(since = 0) {
       reasoningTokens: reasoning ?? null,
       nonReasoningTokens: reasoning === undefined ? null : usage.output_tokens - reasoning,
       seconds, tokensPerSecond: usage.output_tokens / seconds };
+    if (samples.length >= MAX_SAMPLES) { overflow = true; return null; }
     samples.push(sample);
     return sample;
+  }
+
+  /** 账本不依赖测速边界；缺失缓存计数保留为未知，绝不补零。 */
+  function accountFor(usage, mismatch, time) {
+    if (time < since || time < createdAt) return null;
+    if (mismatch || !count(usage?.input_tokens) || !count(usage?.output_tokens) ||
+        (usage.cached_input_tokens !== undefined && (!count(usage.cached_input_tokens) || usage.cached_input_tokens > usage.input_tokens)) ||
+        !Number.isSafeInteger(usage.input_tokens + usage.output_tokens) ||
+        (usage.total_tokens !== undefined && usage.total_tokens !== usage.input_tokens + usage.output_tokens)) {
+      usageSkipped++; return null;
+    }
+    const row = { model, effort, source, project, timestamp: new Date(time).toISOString(),
+      inputTokens: usage.input_tokens, cachedInputTokens: usage.cached_input_tokens ?? null,
+      outputTokens: usage.output_tokens, totalTokens: usage.input_tokens + usage.output_tokens };
+    if (usageSamples.length >= MAX_SAMPLES) { overflow = true; return null; }
+    usageSamples.push(row); return row;
   }
 
   function visit(event) {
@@ -79,6 +100,7 @@ function createAnalyzer(since = 0) {
     const time = timestamp(event.timestamp);
     if (event.type === 'session_meta') {
       sessionId = typeof p.id === 'string' ? p.id : '';
+      project = text(p.cwd) || UNKNOWN;
       executionId = text(p.session_id) || sessionId;
       source = p.thread_source === 'subagent' || p.source?.subagent ? 'subagent' :
         text(p.originator) || text(p.source) || UNKNOWN;
@@ -156,7 +178,8 @@ function createAnalyzer(since = 0) {
       // 同一响应出现冲突计数时不能任取一个；排除已经采纳的样本。
       if (previous.key !== key) {
         if (previous.sample) { samples.splice(samples.indexOf(previous.sample), 1); previous.sample = null; }
-        skipped++;
+        if (previous.usageSample) { usageSamples.splice(usageSamples.indexOf(previous.usageSample), 1); previous.usageSample = null; }
+        usageSkipped++; skipped++;
       } else duplicates++;
       return;
     }
@@ -175,32 +198,37 @@ function createAnalyzer(since = 0) {
           skipped--; observation.sample = sampleFor(observation.request, usage, false);
         }
         if (observation.sample) observation.sample.responseId = p.response_id;
-        responses.set(p.response_id, { key, sample: observation.sample });
+        if (!observation.usageSample && observation.usageRejected) { usageSkipped--; observation.usageSample = accountFor(usage, false, observation.time); }
+        responses.set(p.response_id, { key, sample: observation.sample, usageSample: observation.usageSample });
         observation.owned = true;
       }
-      if (!owned && total) previousTotal = { fingerprint, output: total.output_tokens };
+      if (!owned && total) previousTotal = { fingerprint, input: total.input_tokens, output: total.output_tokens };
       return;
     }
     // 心跳会重复上一请求的 last_token_usage，必须用累计快照去重。
     if (!owned && fingerprint && fingerprint === previousTotal?.fingerprint) { duplicates++; return; }
     const cumulativeMismatch = !owned && total && previousTotal && count(total.output_tokens) &&
       count(previousTotal.output) && count(usage?.output_tokens) && total.output_tokens - previousTotal.output !== usage.output_tokens;
-    if (!owned && total) previousTotal = { fingerprint, output: total.output_tokens };
+    const cumulativeUsageMismatch = cumulativeMismatch || (!owned && total && previousTotal && count(total.input_tokens) &&
+      count(previousTotal.input) && count(usage?.input_tokens) && total.input_tokens - previousTotal.input !== usage.input_tokens);
+    if (!owned && total) previousTotal = { fingerprint, input: total.input_tokens, output: total.output_tokens };
     const current = request;
     request = null;
     if (!pendingCalls.size && !(boundary > current?.end) &&
         !(current?.missingDispatch && boundary === current.end)) boundary = time;
     const beforeSkipped = skipped;
+    const beforeUsageSkipped = usageSkipped;
+    const usageSample = accountFor(usage, cumulativeUsageMismatch, time);
     const sample = sampleFor(current, usage, cumulativeMismatch);
     observation = { owned, key, fingerprint, request: current, sample, mismatch: cumulativeMismatch,
-      rejected: skipped > beforeSkipped, continuity, time, turnId: owned ? p.turn_id : turnId };
+      usageSample, usageRejected: usageSkipped > beforeUsageSkipped, rejected: skipped > beforeSkipped, continuity, time, turnId: owned ? p.turn_id : turnId };
     if (owned) {
       if (sample) sample.responseId = p.response_id;
-      responses.set(p.response_id, { key, sample });
+      responses.set(p.response_id, { key, sample, usageSample });
     }
   }
 
-  return { visit, result: () => ({ sessionId, source, samples, skipped, duplicates, foreignRecords }) };
+  return { visit, result: () => ({ sessionId, source, project, samples, usageSamples, usageSkipped, overflow, skipped, duplicates, foreignRecords }) };
 }
 
 /** 对读取期间变化的日志拒绝出数，避免把半行、追加内容或旧快照当作完整结果。 */
@@ -213,13 +241,16 @@ async function analyzeFile(file, since = 0) {
   const after = await fs.stat(file);
   if (fileKey(before) !== fileKey(after)) throw new Error('会话正在写入，请稍后刷新');
   if (read.errors) throw new Error(`存在 ${read.errors} 行损坏 JSON，未统计该会话`);
-  return analyzer.result();
+  const result = analyzer.result();
+  if (result.overflow) throw new Error('单会话用量或测速计数超过 50000 条，未统计该会话');
+  return result;
 }
 
 /** 按用户选择的数据目录扫描；限制范围时明确报告，绝不悄悄把部分结果当作全量。 */
 async function scanSpeed(home, options = {}, cache = null) {
   if (!ALLOWED_DAYS.includes(options.days)) throw new Error('请选择有效的统计时间范围。');
   const since = options.days ? Date.now() - options.days * DAY_MS : 0;
+  const metric = options.metric === 'usage' ? 'usageSamples' : 'samples';
   const root = await fs.realpath(home);
   const files = [];
   const warnings = [];
@@ -261,17 +292,17 @@ async function scanSpeed(home, options = {}, cache = null) {
         cache?.delete(item.file);
         result = await analyzeFile(item.file, 0); readBytes += item.size;
         if (fileKey(await fs.lstat(item.file)) !== item.key) throw new Error('会话正在写入，请稍后刷新');
-        if (cache && result.samples.length <= MAX_CACHE_SAMPLES) {
+        if (cache && result.samples.length + result.usageSamples.length <= MAX_CACHE_SAMPLES) {
           cache.set(item.file, { key: item.key, result });
-          let retained = [...cache.values()].reduce((sum, value) => sum + value.result.samples.length, 0);
+          let retained = [...cache.values()].reduce((sum, value) => sum + (value.result.samples.length + value.result.usageSamples.length), 0);
           while (cache.size > MAX_CACHE_FILES || retained > MAX_CACHE_SAMPLES) {
             const oldest = cache.keys().next().value;
-            retained -= cache.get(oldest).result.samples.length; cache.delete(oldest);
+            retained -= cache.get(oldest).result.samples.length + cache.get(oldest).result.usageSamples.length; cache.delete(oldest);
           }
         }
       }
-      result = { ...result, samples: result.samples.filter((sample) => Date.parse(sample.timestamp) >= since) };
-      skipped += result.skipped;
+      result = { ...result, samples: result[metric].filter((sample) => Date.parse(sample.timestamp) >= since) };
+      skipped += metric === 'usageSamples' ? result.usageSkipped : result.skipped;
       duplicates += result.duplicates; foreignRecords += result.foreignRecords;
       if (!result.sessionId) { warnings.push(`${name}：缺少会话 ID，未统计。`); continue; }
       if (seenIds.has(result.sessionId) || duplicateIds.has(result.sessionId)) {
@@ -284,7 +315,7 @@ async function scanSpeed(home, options = {}, cache = null) {
       // 明细限制以完整会话为单位，不截断单个会话后冒充全量统计。
       if (sampleCount + result.samples.length > MAX_SAMPLES) { warnings.push(`${name}：样本数量超过本次上限，未统计该会话。`); continue; }
       sampleCount += result.samples.length;
-      sessions.set(result.sessionId, { id: result.sessionId, source: result.source, file: name, samples: result.samples });
+      sessions.set(result.sessionId, { id: result.sessionId, source: result.source, project: result.project, file: name, samples: result.samples });
     } catch (error) { warnings.push(`${name}：${error.message}`); }
   }
   if (cache) {

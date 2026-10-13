@@ -41,14 +41,28 @@ function resetTime(win) {
   return null;
 }
 
+/** 窗口名称仅取接口实际时长；字段缺失时不猜套餐规则。 */
+function windowLabel(win, fallback) {
+  const seconds = win?.limit_window_seconds;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return fallback;
+  const day = 86400, hour = 3600, minute = 60;
+  const duration = seconds % day === 0 ? (seconds / day === 7 ? '每周' : seconds / day + ' 天') :
+    seconds % hour === 0 ? seconds / hour + ' 小时' : seconds % minute === 0 ? seconds / minute + ' 分钟' : seconds + ' 秒';
+  return duration + '窗口';
+}
+
 /** 渲染额度窗口：进度条和大号数字都表示剩余百分比。 */
 function renderWindow(id, win) {
   const root = typeof id === 'string' ? element(id) : id;
+  if (id === 'primary' || id === 'secondary') {
+    root.querySelector('h2').textContent = windowLabel(win, id === 'primary' ? '短期窗口' : '长期窗口');
+    root.querySelector('.bar').setAttribute('aria-label', root.querySelector('h2').textContent + '剩余额度');
+  }
   const known = win && Number.isFinite(win.used_percent);
   const used = known ? Math.min(100, Math.max(0, win.used_percent)) : null;
   const remaining = known ? 100 - used : null;
   root.querySelector('.percent').textContent = known ? `${remaining.toFixed(0)}%` : '—';
-  root.querySelector('.used').textContent = known ? `已用 ${used.toFixed(0)}%` : '无可用数据';
+  root.querySelector('.used').textContent = known ? `已用 ${used.toFixed(0)}%` : win == null ? '接口未提供该窗口' : '窗口数据异常';
   root.querySelector('.fill').style.width = known ? `${remaining}%` : '0%';
   root.style.setProperty('--window-color', known && remaining <= LOW_REMAINING_PERCENT ? 'var(--red)' : known && remaining <= MEDIUM_REMAINING_PERCENT ? 'var(--amber)' : 'var(--accent)');
   const bar = root.querySelector('.bar');
@@ -80,8 +94,8 @@ function renderExtraQuota(data) {
       if (!Number.isFinite(win.used_percent)) { malformed = true; return; }
       const row = element('primary').cloneNode(true);
       row.removeAttribute('id');
-      row.querySelector('h2').textContent = `${name} · ${label}`;
-      row.querySelector('.bar').setAttribute('aria-label', `${name} ${label}剩余额度`);
+      row.querySelector('h2').textContent = `${name} · ${windowLabel(win, label)}`;
+      row.querySelector('.bar').setAttribute('aria-label', `${name} ${windowLabel(win, label)}剩余额度`);
       list.append(row); renderWindow(row, win);
     });
     if (!found) malformed = true;
@@ -91,6 +105,28 @@ function renderExtraQuota(data) {
     warning.hidden = false;
   }
   section.hidden = !list.children.length && !malformed;
+}
+
+/** 显示 ChatGPT 剩余次数，不将独立功能额度并入 Codex 百分比。 */
+function renderFeatureLimits(data) {
+  const list = element('feature-quota-rows'); list.replaceChildren();
+  element('feature-quota-status').textContent = !data ? '等待查询' : data.features_error
+    ? '获取失败：' + data.features_error : '以接口实际返回的剩余次数为准';
+  for (const feature of data?.features || []) {
+    const row = document.createElement('article'); row.className = 'quota-card';
+    const title = document.createElement('h2'); title.textContent = feature.label;
+    const count = document.createElement('strong'); count.className = 'percent';
+    count.textContent = feature.remaining === null ? '—' : String(feature.remaining);
+    const unit = document.createElement('p'); unit.className = 'hint';
+    unit.textContent = feature.remaining === null ? '接口未提供剩余次数' : '剩余次数';
+    const reset = document.createElement('div'); reset.className = 'reset';
+    reset.textContent = feature.resetAt === null ? '重置时间未提供' : dateText(feature.resetAt) + ' 重置';
+    const countdown = document.createElement('div'); countdown.className = 'countdown';
+    row.append(title, count, unit, reset, countdown);
+    if (Number.isFinite(feature.resetAt)) countdowns.push({ element: countdown, time: feature.resetAt });
+    if (feature.error) { const warning = document.createElement('p'); warning.className = 'hint'; warning.textContent = feature.error; row.append(warning); }
+    list.append(row);
+  }
 }
 
 /** 重置卡独立失败时显示真实错误和已知汇总；不把明细失败展示成没有卡片。 */
@@ -144,7 +180,7 @@ function tick() {
 }
 
 /** 刷新时清理旧身份与数据；查询失败只显示真实错误，不残留上个账号信息。 */
-async function refresh() {
+async function refresh(snapshot = null) {
   if (loading) return;
   loading = true;
   result = null;
@@ -159,12 +195,17 @@ async function refresh() {
   renderWindow('primary', null);
   renderWindow('secondary', null);
   renderExtraQuota(null);
+  renderFeatureLimits(null);
   element('card-count').textContent = '等待查询';
   element('cards').replaceChildren();
   try {
-    result = await window.quotaApp.refresh();
+    result = snapshot || await window.quotaApp.refresh();
     if (result.usage_error) throw new Error(result.usage_error);
     const data = result.usage;
+    if (!data.rate_limit.primary_window && !data.rate_limit.secondary_window) {
+      element('notice').textContent = '接口未提供百分比窗口，请前往官方用量页核对；不据此推断无限额度。';
+      element('notice').hidden = false;
+    }
     element('email').textContent = data.email || '账号邮箱未提供';
     element('plan').textContent = PLAN_NAMES[data.plan_type] || data.plan_type || '未知计划';
     element('plan').hidden = false;
@@ -172,11 +213,13 @@ async function refresh() {
     renderWindow('primary', data.rate_limit.primary_window);
     renderWindow('secondary', data.rate_limit.secondary_window);
     renderExtraQuota(data);
+    renderFeatureLimits(result);
     if (data.rate_limit.limit_reached) {
       element('notice').textContent = '当前限额已用尽，请等待重置或前往官方用量页查看。';
       element('notice').hidden = false;
     }
     renderCredits();
+    if (result.monitor_error) { element('notice').textContent = result.monitor_error; element('notice').hidden = false; }
     tick();
     element('status').textContent = '数据仅在本机显示 · 额度以本次查询结果为准';
   } catch (error) {
@@ -184,6 +227,7 @@ async function refresh() {
     element('error').hidden = false;
     element('email').textContent = '未能获取账号信息';
     element('updated').textContent = '查询失败';
+    element('feature-quota-status').textContent = '未能完成查询，请刷新';
     element('card-count').textContent = '未查询';
     element('status').textContent = '请处理上方提示后重新刷新';
   } finally {
@@ -193,7 +237,7 @@ async function refresh() {
   }
 }
 
-element('refresh').addEventListener('click', refresh);
+element('refresh').addEventListener('click', () => refresh());
 element('open-usage').addEventListener('click', async () => {
   try { await window.quotaApp.openUsage(); }
   catch (error) {
@@ -201,5 +245,6 @@ element('open-usage').addEventListener('click', async () => {
     element('error').hidden = false;
   }
 });
+window.quotaApp.onUpdate((snapshot) => { if (!loading) void refresh(snapshot); });
 setInterval(tick, SECOND_MS);
 refresh();

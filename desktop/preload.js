@@ -6,6 +6,18 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('quotaApp', {
   refresh: () => ipcRenderer.invoke('quota:refresh'),
   openUsage: () => ipcRenderer.invoke('quota:open-usage'),
+  settings: () => ipcRenderer.invoke('quota:settings'),
+  saveSettings: (settings) => ipcRenderer.invoke('quota:save-settings', settings),
+  onMonitorNotice: (callback) => {
+    const listener = (_event, message) => callback(message);
+    ipcRenderer.on('quota:monitor-notice', listener);
+    return () => ipcRenderer.removeListener('quota:monitor-notice', listener);
+  },
+  onUpdate: (callback) => {
+    const listener = (_event, result) => callback(result);
+    ipcRenderer.on('quota:update', listener);
+    return () => ipcRenderer.removeListener('quota:update', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('historyApp', {
@@ -14,6 +26,11 @@ contextBridge.exposeInMainWorld('historyApp', {
   chooseDatabase: () => ipcRenderer.invoke('history:choose-database'),
   scan: () => ipcRenderer.invoke('history:scan'),
   speed: (options) => ipcRenderer.invoke('history:speed', options),
+  usage: (options) => ipcRenderer.invoke('history:usage', options),
+  search: (query) => ipcRenderer.invoke('history:search', query),
+  storage: () => ipcRenderer.invoke('history:storage'),
+  previewFullRestore: (id) => ipcRenderer.invoke('history:preview-full-restore', id),
+  applyFullRestore: (token) => ipcRenderer.invoke('history:apply-full-restore', token),
   read: (key) => ipcRenderer.invoke('history:read', key),
   preview: (keys, unarchive) => ipcRenderer.invoke('history:preview', keys, unarchive),
   apply: (token) => ipcRenderer.invoke('history:apply', token),

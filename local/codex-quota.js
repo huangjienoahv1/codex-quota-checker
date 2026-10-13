@@ -8,7 +8,7 @@
  *   2. 用该凭据调用 Codex CLI 自身使用的两个内部接口：
  *      - GET https://chatgpt.com/backend-api/wham/usage                     限额用量与重置时间
  *      - GET https://chatgpt.com/backend-api/wham/rate-limit-reset-credits  重置卡（限额重置点）明细
- *   3. 在终端输出：5 小时窗口 / 每周窗口的剩余百分比、重置倒计时，
+ *   3. 在终端输出：接口实际额度窗口的剩余百分比、重置倒计时，
  *      以及每张重置卡的到期时间。
  *
  * 完整调用链：
@@ -35,6 +35,31 @@ const USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
 const CREDITS_URL = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits';
 /** 单次接口请求超时时间（毫秒） */
 const REQUEST_TIMEOUT_MS = 15000;
+const FEATURES_URL = 'https://chatgpt.com/backend-api/conversation/init';
+const FEATURE_NAMES = { deep_research: '深度研究', image_gen: '图片生成' };
+/** 仅解析所需功能；缺失不当成零，坏字段逐项提示并保留其他有效数据。 */
+function normalizeFeatureLimits(data) {
+  if (!data || !Array.isArray(data.limits_progress)) {
+    throw new Error('ChatGPT 功能额度结构未识别：缺少 limits_progress 数组。');
+  }
+  return Object.entries(FEATURE_NAMES).map(([feature_name, label]) => {
+    const entries = data.limits_progress.filter((item) => item?.feature_name === feature_name);
+    const row = { feature_name, label, remaining: null, resetAt: null, error: null };
+    if (!entries.length) return row;
+    if (entries.length > 1) return { ...row, error: '接口返回重复功能额度，无法确认。' };
+    const item = entries[0];
+    if (Number.isInteger(item.remaining) && item.remaining >= 0) row.remaining = item.remaining;
+    else row.error = '剩余次数字段无效。';
+    if (item.reset_after != null) {
+      const valid = typeof item.reset_after === 'string' && /^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/.test(item.reset_after);
+      const time = valid ? Date.parse(item.reset_after) : NaN;
+      if (Number.isFinite(time)) row.resetAt = time;
+      else row.error = [row.error, '重置时间字段无效。'].filter(Boolean).join(' ');
+    }
+    return row;
+  });
+}
+
 /** 进度条字符宽度 */
 const BAR_WIDTH = 12;
 /** 重置卡剩余有效期不足该毫秒数时，标记「即将到期」 */
@@ -82,7 +107,7 @@ function readCodexAuth() {
  * usage 和重置卡两个接口的认证方式、错误语义完全一致，统一走这里。
  * 成功返回解析后的 JSON；失败抛出带可读信息的错误。
  */
-async function fetchJson(tokens, url) {
+async function fetchJson(tokens, url, options = {}) {
   const headers = {
     Authorization: `Bearer ${tokens.access_token}`,
     Accept: 'application/json',
@@ -98,7 +123,8 @@ async function fetchJson(tokens, url) {
   let res;
   try {
     res = await fetch(url, {
-      headers,
+      ...options,
+      headers: { ...headers, ...options.headers },
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
   } catch (err) {
@@ -112,6 +138,9 @@ async function fetchJson(tokens, url) {
     throw new Error(`读取接口响应失败：${err.message}（请检查网络或代理）`);
   }
 
+  if (url === FEATURES_URL && res.status === 403) {
+    throw new Error('ChatGPT 功能额度接口返回 HTTP 403：当前桌面凭据或网络无法访问，请用已登录 ChatGPT 的 Chrome 插件查询。');
+  }
   if (res.status === 401) {
     throw new Error(MSG_TOKEN_EXPIRED);
   }
@@ -126,11 +155,22 @@ async function fetchJson(tokens, url) {
   }
 }
 
-/** 校验主数据；至少一个有效窗口，存在但损坏的窗口不能当作成功。 */
+/** 窗口名称仅取接口实际时长；字段缺失时不猜套餐规则。 */
+function quotaWindowLabel(win, fallback) {
+  const seconds = win?.limit_window_seconds;
+  if (!Number.isSafeInteger(seconds) || seconds <= 0) return fallback;
+  const day = 86400, hour = 3600, minute = 60;
+  const duration = seconds % day === 0 ? (seconds / day === 7 ? '每周' : seconds / day + ' 天') :
+    seconds % hour === 0 ? seconds / hour + ' 小时' : seconds % minute === 0 ? seconds / minute + ' 分钟' : seconds + ' 秒';
+  return duration + '窗口';
+}
+
+/** 校验主数据；没有窗口时需有明确状态，损坏窗口不能当作成功。 */
 function validateUsage(data) {
   const rl = data && data.rate_limit;
   const windows = rl ? [rl.primary_window, rl.secondary_window] : [];
-  if (!windows.some((win) => win && Number.isFinite(win.used_percent)) ||
+  const missingWindows = windows.every((win) => win == null) && typeof rl?.allowed === 'boolean' && typeof rl?.limit_reached === 'boolean';
+  if ((!missingWindows && !windows.some((win) => win && Number.isFinite(win.used_percent))) ||
       windows.some((win) => win != null && !Number.isFinite(win.used_percent))) {
     throw new Error(MSG_USAGE_SCHEMA);
   }
@@ -155,7 +195,7 @@ function clampPercent(value) {
  */
 function renderWindow(label, win) {
   if (!win || !Number.isFinite(win.used_percent)) {
-    console.log(`${label}：无数据`);
+    console.log(`${label}：${win == null ? '接口未提供该窗口' : '窗口数据异常'}`);
     return;
   }
   const used = clampPercent(win.used_percent);
@@ -260,8 +300,8 @@ function renderQuota(data, creditsData, creditsError) {
   if (rl.limit_reached) {
     console.log('⚠  当前限额已用尽（limit_reached=true）');
   }
-  renderWindow('5 小时窗口', rl.primary_window);
-  renderWindow('每周窗口', rl.secondary_window);
+  renderWindow(quotaWindowLabel(rl.primary_window, '短期窗口'), rl.primary_window);
+  renderWindow(quotaWindowLabel(rl.secondary_window, '长期窗口'), rl.secondary_window);
 
   renderCredits(creditsData, creditsError, data);
   console.log('');
@@ -300,10 +340,10 @@ async function pauseIfInteractiveSeaLaunch() {
 
 /**
  * 读取本机凭据并查询额度与重置卡，供命令行和桌面主进程共用。
- * 返回原始接口数据及各自的错误信息；不打印、不写盘、不返回凭据。
- * 凭据缺失直接抛错，两个接口独立校验，重置卡失败不掩盖成功的额度。
+ * 返回 Codex 原始数据、可选的规范化 ChatGPT 功能额度及各自错误；不返回凭据。
+ * 凭据缺失直接抛错，各接口独立校验；CLI 默认不查询 ChatGPT 功能额度。
  */
-async function queryQuota() {
+async function queryQuota({ includeFeatures = false } = {}) {
   const auth = readCodexAuth();
   if (!auth || !auth.tokens || !auth.tokens.access_token) {
     throw new Error(MSG_NO_OAUTH);
@@ -314,10 +354,13 @@ async function queryQuota() {
   const results = await Promise.allSettled([
     fetchJson(auth.tokens, USAGE_URL),
     fetchJson(auth.tokens, CREDITS_URL),
+    ...(includeFeatures ? [fetchJson(auth.tokens, FEATURES_URL, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversation_id: null, gizmo_id: null, requested_default_model: null, timezone_offset_min: new Date().getTimezoneOffset() }),
+    })] : []),
   ]);
-  const output = {};
-  const keys = ['usage', 'credits'];
-  const validators = [validateUsage, validateCredits];
+  const output = { accountId: auth.tokens.account_id || null };
+  const keys = ['usage', 'credits', 'features'];
+  const validators = [validateUsage, validateCredits, normalizeFeatureLimits];
   results.forEach((result, index) => {
     const key = keys[index];
     if (result.status === 'rejected') {
@@ -327,9 +370,16 @@ async function queryQuota() {
     // 保留原始结构用于 --json 排查，展示层必须先检查对应错误。
     output[key] = result.value;
     try {
-      validators[index](result.value);
+      if (result.value?.account_id && result.value.account_id !== auth.tokens.account_id) {
+        throw new Error('接口返回的账户与当前登录账户不一致。');
+      }
+      const normalized = validators[index](result.value);
+      if (key === 'features') {
+        output.features = normalized;
+      }
     } catch (err) {
       output[key + '_error'] = err.message;
+      if (key === 'features') delete output.features;
     }
   });
   return output;
@@ -365,5 +415,5 @@ async function main() {
 }
 
 // 作为桌面主进程模块加载时不触发命令行查询。SEA 入口没有父模块。
-module.exports = { queryQuota };
+module.exports = { queryQuota, quotaWindowLabel, validateUsage };
 if (!module.parent) main();
