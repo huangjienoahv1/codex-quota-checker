@@ -1,7 +1,7 @@
 'use strict';
 
 /** 桌面入口：窗口 → 固定 IPC → 共用查询模块；凭据只留在主进程内存。 */
-const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, Notification } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, Notification, net } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const CORE_PATH = app.isPackaged
@@ -11,6 +11,8 @@ const { queryQuota } = require(CORE_PATH);
 const { HistoryService } = require('./history-service');
 const { createSpeedScanner } = require('./speed-service');
 const { MonitorService } = require('./monitor-service');
+const { createStatusReader, STATUS_URL } = require('./status-service');
+const readStatus = createStatusReader((url, options) => net.fetch(url, options));
 const scanSpeed = createSpeedScanner();
 const fs = require('node:fs').promises;
 const PAGE_PATH = path.join(__dirname, 'ui', 'index.html');
@@ -268,6 +270,15 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('quota:open-usage', (event) => {
       checkSender(event);
       return shell.openExternal(USAGE_URL);
+    });
+    ipcMain.handle('quota:service-status', async (event) => {
+      checkSender(event);
+      try { return { ok: true, data: await readStatus() }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    });
+    ipcMain.handle('quota:open-status', (event) => {
+      checkSender(event);
+      return shell.openExternal(STATUS_URL);
     });
     registerHistory();
     createWindow();

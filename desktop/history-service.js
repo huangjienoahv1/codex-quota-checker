@@ -9,12 +9,15 @@ const fsp = fs.promises;
 const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
+const zlib = require('node:zlib');
 const { parse: parseToml } = require('smol-toml');
 const DEFAULT_PROVIDER = 'openai';
 const INDEX_NAME = 'session_index.jsonl';
 const SESSION_DIRS = ['sessions', 'archived_sessions'];
 const SCAN_LINE_LIMIT = 300;
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
+const MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
+const ZSTD_WINDOW_LOG_MAX = 27;
 const MAX_VIEW_CHARS = 4 * 1024 * 1024;
 const MAX_SELECTION = 200;
 const PLAN_TTL_MS = 10 * 60 * 1000;
@@ -30,6 +33,27 @@ const json = (value) => JSON.stringify(value);
 const digest = (value) => crypto.createHash('sha256').update(value).digest('hex');
 const statDate = (value) => new Date(value);
 const defaultHome = () => path.resolve(process.env.CODEX_HOME || path.join(os.homedir(), '.codex'));
+const isCompressedSession = (file) => file.endsWith('.jsonl.zst');
+const isSessionFile = (file) => file.endsWith('.jsonl') || isCompressedSession(file);
+const logicalSessionPath = (file) => isCompressedSession(file) ? file.slice(0, -4) : file;
+let zstdIntegrityError;
+
+/** 旧 Node 的 Zstandard 实现会静默接受截断帧；仅在原生完整性校验可靠时开放读取。 */
+function assertZstdIntegrity() {
+  if (zstdIntegrityError === undefined) {
+    let message = null;
+    if (typeof zlib.createZstdDecompress !== 'function' || typeof zlib.zstdCompressSync !== 'function') {
+      message = '当前运行环境不支持 Zstandard，请使用新版桌面程序或支持 Zstandard 的 Node.js。';
+    } else {
+      const probe = zlib.zstdCompressSync(Buffer.from('Zstandard integrity probe'));
+      let rejected = false;
+      try { zlib.zstdDecompressSync(probe.subarray(0, -1)); } catch { rejected = true; }
+      if (!rejected) message = '当前 Node.js 的 Zstandard 实现无法识别截断文件，已停止读取压缩会话。请升级 Node.js 或使用新版桌面程序。';
+    }
+    zstdIntegrityError = message;
+  }
+  if (zstdIntegrityError) throw new Error(zstdIntegrityError);
+}
 
 /** 可选文件缺失不等于读取失败；权限、损坏和其他 I/O 异常继续向调用方报告。 */
 async function optionalFile(file) {
@@ -49,12 +73,18 @@ async function regularFile(file, root) {
   return stat;
 }
 
-/** 流式读取 JSONL，限制单行大小；损坏记录计入诊断，绝不静默修复正文。 */
-async function readRecords(file, visitor, limit = Infinity) {
-  const stream = fs.createReadStream(file);
+/** 流式读取普通及 Zstandard JSONL；压缩内容按解压后的大小限流，不写出临时明文。 */
+async function readRecords(file, visitor, limit = Infinity, maxBytes = isCompressedSession(file) ? MAX_DECOMPRESSED_BYTES : Infinity) {
+  const compressed = isCompressedSession(file);
+  if (compressed) assertZstdIntegrity();
+  const decoder = compressed ? zlib.createZstdDecompress({ params: { [zlib.constants.ZSTD_d_windowLogMax]: ZSTD_WINDOW_LOG_MAX } }) : null;
+  const input = fs.createReadStream(file);
+  if (decoder) input.on('error', (error) => decoder.destroy(error));
+  const stream = decoder ? input.pipe(decoder) : input;
   let pending = Buffer.alloc(0);
   let lines = 0;
   let errors = 0;
+  let bytes = 0;
   const visit = (raw) => {
     lines++;
     const text = raw.toString('utf8').replace(/^\uFEFF/, '').trim();
@@ -65,19 +95,24 @@ async function readRecords(file, visitor, limit = Infinity) {
   };
   try {
     for await (const chunk of stream) {
+      bytes += chunk.length;
+      if (bytes > maxBytes) throw new Error('会话读取超过本次字节上限（压缩文件按解压后计），已停止读取。');
       pending = Buffer.concat([pending, chunk]);
       let offset;
       while ((offset = pending.indexOf(10)) >= 0) {
         if (offset > MAX_LINE_BYTES) throw new Error('JSONL 单行超过 16 MB，已停止读取。');
         visit(pending.subarray(0, offset));
         pending = pending.subarray(offset + 1);
-        if (lines >= limit) return { errors, limited: true };
+        if (lines >= limit) return { errors, limited: true, bytes };
       }
       if (pending.length > MAX_LINE_BYTES) throw new Error('JSONL 单行超过 16 MB，已停止读取。');
     }
     if (pending.length) visit(pending);
-    return { errors, limited: false };
-  } finally { stream.destroy(); }
+    return { errors, limited: false, bytes };
+  } catch (error) {
+    error.readBytes = bytes;
+    throw error;
+  } finally { stream.destroy(); input.destroy(); }
 }
 
 /** 只遍历指定会话目录，不跟随目录符号链接，不扫描凭据或应用私有缓存。 */
@@ -92,7 +127,25 @@ async function* sessionFiles(directory, strict = false) {
     const file = path.join(directory, entry.name);
     if (strict && entry.isSymbolicLink()) throw new Error('全量备份不支持会话目录中的符号链接：' + file);
     if (entry.isDirectory()) yield* sessionFiles(file, strict);
-    else if (entry.isFile() && entry.name.endsWith('.jsonl')) yield file;
+    else if (entry.isFile() && isSessionFile(entry.name)) yield file;
+  }
+}
+
+/** 只读视图按逻辑路径去重：同目录普通版优先，sessions 优先于 archived_sessions。备份仍遍历全部副本。 */
+async function* logicalSessionFiles(home) {
+  const seen = new Set();
+  for (const directory of SESSION_DIRS) {
+    const root = path.join(home, directory);
+    const candidates = new Map();
+    for await (const file of sessionFiles(root)) {
+      const key = logicalSessionPath(path.relative(root, file));
+      if (!candidates.has(key) || !isCompressedSession(file)) candidates.set(key, file);
+    }
+    for (const [key, file] of candidates) {
+      if (seen.has(key)) continue;
+      seen.add(key);
+      yield file;
+    }
   }
 }
 
@@ -311,36 +364,35 @@ class HistoryService {
       const index = new Map(context.index.filter((line) => line.record?.id).map((line) => [line.record.id, line.record]));
       const records = new Map();
       const found = new Set();
-      for (const directory of SESSION_DIRS) {
-        for await (const file of sessionFiles(path.join(this.home, directory))) {
-          try {
-            const stat = await regularFile(file, this.home);
-            let meta = null;
-            let turn = null;
-            let firstUser = '';
-            const parsed = await readRecords(file, (record, line) => {
-              if (line === 1 && record.type === 'session_meta') meta = record.payload;
-              if (!turn && record.type === 'turn_context') turn = record.payload;
-              if (!firstUser) { const message = visibleMessage(record); if (message?.role === 'user') firstUser = message.text; }
-            }, SCAN_LINE_LIMIT);
-            if (!meta?.id || typeof meta.id !== 'string') throw new Error('没有有效的 session_meta 首行。');
-            const row = rows.get(meta.id) || null;
-            const archived = directory === 'archived_sessions' || Boolean(row?.archived);
-            const title = row?.name || index.get(meta.id)?.thread_name || row?.title || firstUser.slice(0, 120) || meta.id;
-            const issues = [];
-            if ((meta.model_provider || DEFAULT_PROVIDER) !== context.provider || (row && row.model_provider !== context.provider)) issues.push('供应商不一致（可能隐藏）');
-            if (!row) issues.push('SQLite 索引缺失');
-            if (row?.has_user_event === 0 && firstUser) issues.push('用户消息标记缺失（可能隐藏）');
-            if (!index.has(meta.id)) issues.push('侧边栏索引缺失');
-            if (archived) issues.push('已归档');
-            if (row && path.resolve(row.rollout_path || '') !== path.resolve(file)) issues.push('索引文件路径不一致');
-            if (parsed.errors) issues.push('扫描范围内存在损坏记录');
-            if (found.has(meta.id)) issues.push('会话 ID 重复，禁止修复');
-            found.add(meta.id);
-            const key = digest(path.relative(this.home, file));
-            records.set(key, { key, id: meta.id, file, meta, turn, row, stat, firstUser, title, archived, issues, malformed: parsed.errors });
-          } catch (error) { warnings.push(path.relative(this.home, file) + '：' + error.message); }
-        }
+      for await (const file of logicalSessionFiles(this.home)) {
+        try {
+          const stat = await regularFile(file, this.home);
+          let meta = null;
+          let turn = null;
+          let firstUser = '';
+          const parsed = await readRecords(file, (record, line) => {
+            if (line === 1 && record.type === 'session_meta') meta = record.payload;
+            if (!turn && record.type === 'turn_context') turn = record.payload;
+            if (!firstUser) { const message = visibleMessage(record); if (message?.role === 'user') firstUser = message.text; }
+          }, SCAN_LINE_LIMIT);
+          if (!meta?.id || typeof meta.id !== 'string') throw new Error('没有有效的 session_meta 首行。');
+          const row = rows.get(meta.id) || null;
+          const archived = path.relative(this.home, file).split(path.sep)[0] === 'archived_sessions' || Boolean(row?.archived);
+          const title = row?.name || index.get(meta.id)?.thread_name || row?.title || firstUser.slice(0, 120) || meta.id;
+          const issues = [];
+          if ((meta.model_provider || DEFAULT_PROVIDER) !== context.provider || (row && row.model_provider !== context.provider)) issues.push('供应商不一致（可能隐藏）');
+          if (!row) issues.push('SQLite 索引缺失');
+          if (row?.has_user_event === 0 && firstUser) issues.push('用户消息标记缺失（可能隐藏）');
+          if (!index.has(meta.id)) issues.push('侧边栏索引缺失');
+          if (archived) issues.push('已归档');
+          if (row && logicalSessionPath(path.resolve(row.rollout_path || '')) !== logicalSessionPath(path.resolve(file))) issues.push('索引文件路径不一致');
+          if (isCompressedSession(file)) issues.push('压缩会话只读（可全量备份与恢复）');
+          if (parsed.errors) issues.push('扫描范围内存在损坏记录');
+          if (found.has(meta.id)) issues.push('会话 ID 重复，禁止修复');
+          found.add(meta.id);
+          const key = digest(path.relative(this.home, file));
+          records.set(key, { key, id: meta.id, file, meta, turn, row, stat, firstUser, title, archived, issues, malformed: parsed.errors });
+        } catch (error) { warnings.push(path.relative(this.home, file) + '：' + error.message); }
       }
       const counts = new Map();
       for (const item of records.values()) counts.set(item.id, (counts.get(item.id) || 0) + 1);
@@ -428,6 +480,7 @@ class HistoryService {
       }
       if (context.indexError) throw new Error(context.indexError + '；本工具不会覆盖损坏索引。');
       const items = this.selected(keys);
+      if (items.some((item) => isCompressedSession(item.file))) throw new Error('压缩会话不支持元数据修复。请先在 Codex 中打开该会话，恢复为普通日志后重新扫描；可直接浏览、搜索、导出及全量备份恢复。');
       const entries = [];
       const db = openDatabase(context.dbPath);
       try {
@@ -967,4 +1020,4 @@ class HistoryService {
   }
 }
 
-module.exports = { HistoryService, readRecords, sessionFiles, regularFile, safeDestination, fileHash, openDatabase, messageText, visibleMessage };
+module.exports = { HistoryService, readRecords, sessionFiles, logicalSessionFiles, isSessionFile, regularFile, safeDestination, fileHash, openDatabase, messageText, visibleMessage };

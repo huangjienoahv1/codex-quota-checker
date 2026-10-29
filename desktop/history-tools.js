@@ -27,11 +27,12 @@ async function searchHistory(service, query) {
   const records = [...service.records.values()].sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs);
   for (const item of records) {
     if (scanned >= MAX_SEARCH_FILES || matches.length >= MAX_SEARCH_RESULTS) { limited = true; break; }
+    let reservedBytes = 0;
     try {
       const before = await regularFile(item.file, service.home);
       if (before.size > MAX_FILE_BYTES) { warnings.push(item.title + '：超过 128 MB，未搜索'); limited = true; continue; }
       if (bytes + before.size > MAX_SEARCH_BYTES) { limited = true; break; }
-      bytes += before.size; scanned++;
+      bytes += before.size; reservedBytes = before.size; scanned++;
       const snippets = [];
       const parsed = await readRecords(item.file, (record) => {
         const message = visibleMessage(record);
@@ -43,11 +44,15 @@ async function searchHistory(service, query) {
           const snippet = { role, timestamp, text: text.slice(Math.max(0, index - SNIPPET_RADIUS), index + term.length + SNIPPET_RADIUS) };
           if (!snippets.some((entry) => entry.role === role && entry.timestamp === timestamp && entry.text === snippet.text)) snippets.push(snippet);
         }
-      });
+      }, Infinity, Math.min(MAX_FILE_BYTES, MAX_SEARCH_BYTES - bytes + before.size));
+      bytes += Math.max(0, parsed.bytes - before.size);
       if (signature(before) !== signature(await regularFile(item.file, service.home))) throw new Error('搜索期间会话发生变化，未采用结果');
       if (parsed.errors) { limited = true; warnings.push(item.title + '：损坏 JSON 行 ' + parsed.errors + ' 条，搜索结果不完整'); }
       if (snippets.length) matches.push({ key: item.key, snippets });
-    } catch (error) { limited = true; warnings.push(item.title + '：' + error.message); }
+    } catch (error) {
+      bytes += Math.max(0, (error.readBytes || 0) - reservedBytes);
+      limited = true; warnings.push(item.title + '：' + error.message);
+    }
   }
   return { query: query.trim(), matches, scanned, total: records.length, bytes, limited, warnings };
 }
@@ -99,7 +104,7 @@ async function storageReport(service) {
   if (growthBytes >= GROWTH_WARNING_BYTES) warnings.push('自上次体检增长超过 1 GiB，请检查大文件排行。');
   service.storageSnapshot = { home, bytes, time: now };
   return { home, bytes, files, databases, largest, disks, growthBytes, previousAt: previous?.home === home ? previous.time : null,
-    fetchedAt: now, warnings, scope: '会话 JSONL 与聊天数据库 / WAL / SHM；不含项目、工具备份及其他应用缓存。' };
+    fetchedAt: now, warnings, scope: '普通及压缩会话 JSONL（按磁盘实际大小）与聊天数据库 / WAL / SHM；不含项目、工具备份及其他应用缓存。' };
 }
 
 module.exports = { searchHistory, storageReport };

@@ -14,6 +14,7 @@ const EXTRA_QUOTA_TITLE = '模型专属额度';
 let loading = false;
 let result = null;
 let countdowns = [];
+let paceWindows = [];
 const element = (id) => document.getElementById(id);
 
 /** 本地时间显示；时刻缺失时明确显示未知，不推测到期时间。 */
@@ -51,6 +52,20 @@ function windowLabel(win, fallback) {
   return duration + '窗口';
 }
 
+/** 节奏始终使用采集时的数值，倒计时变化不会让旧额度看起来自动恢复。 */
+function renderPace(target, win) {
+  target.hidden = !win;
+  const pace = QuotaPace.measure(win, result?.fetchedAt);
+  target.dataset.state = pace?.state || 'unknown';
+  target.title = '按本次采集用量与接口窗口时长线性比较；差值在 5 个百分点内视为接近，仅供安排用量，不预测实际耗尽时间。';
+  if (!pace) { target.textContent = '使用节奏暂不可用（窗口时长或重置时间缺失、异常）'; return; }
+  if (pace.state === 'expired') { target.textContent = '已到重置时间，请刷新后查看使用节奏'; return; }
+  const difference = Math.abs(pace.difference).toFixed(1);
+  target.textContent = (pace.state === 'ahead' ? `消耗快于时间进度 ${difference} 个百分点` :
+    pace.state === 'behind' ? `消耗慢于时间进度 ${difference} 个百分点` : '消耗与时间进度接近') +
+    ` · 采集时窗口已过 ${pace.elapsedPercent.toFixed(1)}%`;
+}
+
 /** 渲染额度窗口：进度条和大号数字都表示剩余百分比。 */
 function renderWindow(id, win) {
   const root = typeof id === 'string' ? element(id) : id;
@@ -72,6 +87,10 @@ function renderWindow(id, win) {
   root.querySelector('.reset').textContent = reset !== null ? `${dateText(reset)} 重置` : '重置时间未知';
   root.querySelector('.countdown').textContent = '—';
   if (reset !== null) countdowns.push({ element: root.querySelector('.countdown'), time: reset });
+  let pace = root.querySelector('.pace');
+  if (!pace) { pace = document.createElement('p'); pace.className = 'hint pace'; root.append(pace); }
+  renderPace(pace, win);
+  if (win) paceWindows.push({ element: pace, win });
 }
 
 /** 可选模型额度逐窗口校验；坏数据明确提示，不影响通用额度与有效的其他窗口。 */
@@ -167,6 +186,7 @@ function renderCredits() {
 
 /** 更新倒计时和即将到期提示，卡片有效性仍以本次官方接口结果为准。 */
 function tick() {
+  paceWindows.forEach((item) => renderPace(item.element, item.win));
   countdowns.forEach((item) => {
     const remaining = item.time - Date.now();
     item.element.textContent = remaining > 0 ? duration(remaining) : item.row ? '已到期 · 请刷新确认' : '已到重置时间 · 请刷新';
@@ -185,6 +205,7 @@ async function refresh(snapshot = null) {
   loading = true;
   result = null;
   countdowns = [];
+  paceWindows = [];
   element('refresh').disabled = true;
   element('refresh').querySelector('span').textContent = '查询中…';
   element('error').hidden = true;

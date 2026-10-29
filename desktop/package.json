@@ -30,6 +30,7 @@
       "history-service.js",
       "speed-service.js",
       "monitor-service.js",
+      "status-service.js",
       "history-tools.js",
       "full-restore.js"
     ],

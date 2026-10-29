@@ -6,6 +6,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('quotaApp', {
   refresh: () => ipcRenderer.invoke('quota:refresh'),
   openUsage: () => ipcRenderer.invoke('quota:open-usage'),
+  serviceStatus: () => ipcRenderer.invoke('quota:service-status'),
+  openStatus: () => ipcRenderer.invoke('quota:open-status'),
   settings: () => ipcRenderer.invoke('quota:settings'),
   saveSettings: (settings) => ipcRenderer.invoke('quota:save-settings', settings),
   onMonitorNotice: (callback) => {

@@ -3,8 +3,7 @@
 /** 只读分析已有会话，不请求模型、不读取凭据；日志只能提供有效速度估算。 */
 const fs = require('node:fs').promises;
 const path = require('node:path');
-const { readRecords, sessionFiles } = require('./history-service');
-const SESSION_DIRS = ['sessions', 'archived_sessions'];
+const { readRecords, logicalSessionFiles } = require('./history-service');
 const DAY_MS = 24 * 60 * 60 * 1000;
 const ALLOWED_DAYS = [1, 7, 30, 0];
 const MAX_FILES = 2000;
@@ -232,18 +231,24 @@ function createAnalyzer(since = 0) {
 }
 
 /** 对读取期间变化的日志拒绝出数，避免把半行、追加内容或旧快照当作完整结果。 */
-async function analyzeFile(file, since = 0) {
+async function analyzeFile(file, since = 0, maxBytes = MAX_FILE_BYTES) {
   const before = await fs.lstat(file);
   if (!before.isFile() || before.isSymbolicLink()) throw new Error('不支持符号链接或非普通会话文件');
   if (before.size > MAX_FILE_BYTES) throw new Error('单会话超过 128 MB，未统计');
   const analyzer = createAnalyzer(since);
-  const read = await readRecords(file, analyzer.visit);
-  const after = await fs.stat(file);
-  if (fileKey(before) !== fileKey(after)) throw new Error('会话正在写入，请稍后刷新');
-  if (read.errors) throw new Error(`存在 ${read.errors} 行损坏 JSON，未统计该会话`);
-  const result = analyzer.result();
-  if (result.overflow) throw new Error('单会话用量或测速计数超过 50000 条，未统计该会话');
-  return result;
+  let read;
+  try {
+    read = await readRecords(file, analyzer.visit, Infinity, maxBytes);
+    const after = await fs.stat(file);
+    if (fileKey(before) !== fileKey(after)) throw new Error('会话正在写入，请稍后刷新');
+    if (read.errors) throw new Error(`存在 ${read.errors} 行损坏 JSON，未统计该会话`);
+    const result = analyzer.result();
+    if (result.overflow) throw new Error('单会话用量或测速计数超过 50000 条，未统计该会话');
+    return { ...result, readBytes: read.bytes };
+  } catch (error) {
+    error.readBytes ??= read?.bytes || 0;
+    throw error;
+  }
 }
 
 /** 按用户选择的数据目录扫描；限制范围时明确报告，绝不悄悄把部分结果当作全量。 */
@@ -254,12 +259,10 @@ async function scanSpeed(home, options = {}, cache = null) {
   const root = await fs.realpath(home);
   const files = [];
   const warnings = [];
-  for (const directory of SESSION_DIRS) {
-    for await (const file of sessionFiles(path.join(root, directory))) {
-      const stat = await fs.lstat(file);
-      if (!stat.isFile() || stat.isSymbolicLink()) { warnings.push(`${file}：不是普通会话文件，未统计。`); continue; }
-      files.push({ file, size: stat.size, modified: stat.mtimeMs, key: fileKey(stat) });
-    }
+  for await (const file of logicalSessionFiles(root)) {
+    const stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.isSymbolicLink()) { warnings.push(`${file}：不是普通会话文件，未统计。`); continue; }
+    files.push({ file, size: stat.size, modified: stat.mtimeMs, key: fileKey(stat) });
   }
   files.sort((a, b) => b.modified - a.modified);
   if (files.length > MAX_FILES) warnings.push(`共有 ${files.length} 个文件，本次最多读取最近修改的 ${MAX_FILES} 个。`);
@@ -286,11 +289,18 @@ async function scanSpeed(home, options = {}, cache = null) {
       let result;
       if (cached?.key === item.key) {
         if (fileKey(await fs.lstat(item.file)) !== item.key) throw new Error('会话正在写入，请稍后刷新');
-        result = cached.result; cachedFiles++;
+        result = cached.result;
+        if (bytes + Math.max(0, result.readBytes - item.size) > MAX_SCAN_BYTES) {
+          warnings.push('已达到本次扫描上限（512 MB，压缩文件按解压后计），后续文件未统计。'); break;
+        }
+        bytes += Math.max(0, result.readBytes - item.size);
+        cachedFiles++;
         cache.delete(item.file); cache.set(item.file, cached);
       } else {
         cache?.delete(item.file);
-        result = await analyzeFile(item.file, 0); readBytes += item.size;
+        result = await analyzeFile(item.file, 0, Math.min(MAX_FILE_BYTES, MAX_SCAN_BYTES - bytes + item.size));
+        readBytes += result.readBytes;
+        bytes += Math.max(0, result.readBytes - item.size);
         if (fileKey(await fs.lstat(item.file)) !== item.key) throw new Error('会话正在写入，请稍后刷新');
         if (cache && result.samples.length + result.usageSamples.length <= MAX_CACHE_SAMPLES) {
           cache.set(item.file, { key: item.key, result });
@@ -316,7 +326,11 @@ async function scanSpeed(home, options = {}, cache = null) {
       if (sampleCount + result.samples.length > MAX_SAMPLES) { warnings.push(`${name}：样本数量超过本次上限，未统计该会话。`); continue; }
       sampleCount += result.samples.length;
       sessions.set(result.sessionId, { id: result.sessionId, source: result.source, project: result.project, file: name, samples: result.samples });
-    } catch (error) { warnings.push(`${name}：${error.message}`); }
+    } catch (error) {
+      bytes += Math.max(0, (error.readBytes || 0) - item.size);
+      readBytes += error.readBytes || 0;
+      warnings.push(`${name}：${error.message}`);
+    }
   }
   if (cache) {
     const present = new Set(files.map((item) => item.file));

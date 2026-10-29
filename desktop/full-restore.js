@@ -4,7 +4,7 @@
 const fs = require('node:fs').promises;
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { regularFile, safeDestination, fileHash, openDatabase } = require('./history-service');
+const { regularFile, safeDestination, fileHash, openDatabase, isSessionFile } = require('./history-service');
 const PLAN_TTL_MS = 10 * 60000;
 const FORMAT_VERSION = 1;
 const MAX_MANIFEST_BYTES = 32 * 1024 * 1024;
@@ -55,7 +55,7 @@ async function backupData(service, id) {
     const relative = path.relative(service.home, source);
     const parts = relative.split(path.sep);
     let root;
-    if (entry.kind === 'session' && SESSION_ROOTS.includes(parts[0]) && source.endsWith('.jsonl')) root = service.home;
+    if (entry.kind === 'session' && SESSION_ROOTS.includes(parts[0]) && isSessionFile(source)) root = service.home;
     else if (entry.kind === 'index' && INDEX_NAMES.includes(relative)) root = service.home;
     else if (entry.kind === 'database' && DATABASE_NAME.test(path.basename(source)) &&
         databaseRoots.includes(path.dirname(source))) root = path.dirname(source);

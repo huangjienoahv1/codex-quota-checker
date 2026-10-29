@@ -26,6 +26,8 @@ Windows 下载 `codex-quota-desktop-win-x64.exe`，双击直接打开独立窗�
 
 官方返回 `additional_rate_limits` 时，桌面版额外显示“模型专属额度”（例如 Spark 的独立窗口），使用接口提供的名称、剩余比例与重置时间。字段未提供时隐藏；部分窗口损坏时显示明确提示，并保留通用额度和其他有效窗口。模型额度独立展示，不参与通用剩余额度的计算；Chrome 与 CLI 暂未增加这一展示。
 
+桌面额度卡片增加“使用节奏”：以**本次采集时的已用百分比**与接口实际窗口经过比例线性比较，显示快于、慢于或接近时间进度（差值在 5 个百分点内视为接近）。支持接口明确提供时长的短期、每周及固定 30 天等窗口；不根据套餐推算窗口。窗口时长或重置时间缺失、异常时显示暂不可用，到重置时刻后要求刷新。节奏只供安排用量，不预测耗尽时间；倒计时变化不更新采集时的额度或节奏数值。
+
 桌面版复用本地查询实现，仍需要 `~/.codex/auth.json` 中有效的 ChatGPT 登录凭据，并支持 `CODEX_HOME`。不内置登录、不读取 Mac 钥匙串、不打包凭据；接口请求只在主进程执行，页面无法读取令牌。完整查询结果只在内存展示；开启后台监控后仅把设置、账户标识的 SHA-256、数值检查点和通知去重哈希写入本机 `monitor-settings.json`，不保存令牌、邮箱或完整接口响应。
 
 开发与构建（仅构建机需要 Node.js 与 npm）：
@@ -40,6 +42,10 @@ npm run build:win
 Mac 上执行 `npm run build:mac -- --arm64` 或 `npm run build:mac -- --x64`。产物在 `desktop/dist/`；Windows 为免安装便携 EXE，Mac 为含 `.app` 的 ZIP。Windows 未签名，Mac 未使用 Apple 开发者证书及公证，首次运行可能被系统拦截。
 
 GitHub 的 **Build native packages** 工作流同时上传命令行包与桌面包，桌面产物以 `desktop-` 开头区分。Mac 构建和运行需以实际 Actions 结果或 Mac 实测为准。
+
+### 官方服务状态
+
+额度概览新增“OpenAI 服务状态”：从 [官方状态页](https://status.openai.com/) 的公共摘要与完整组件接口读取整体状态、Codex 相关组件和当前事件。无需登录、不发送账号凭据；与额度查询独立，查询失败不影响额度卡片。启动时读取，额度概览可见时每 5 分钟刷新，也可手动刷新；一分钟内复用成功结果，超过 10 分钟标记过期。请求失败明确显示状态未知或保留上次结果并标记失效，不将缺失或未知状态显示为正常。显示采集时间及官方更新时间，事件保留官方原文、最多展示 10 项，可打开官网核对。整体异常不等于 Codex 异常，官方状态也不代表单个账号或本地网络一定可用。本次仅桌面版增加此功能，Chrome 插件和 CLI 保持原有行为。
 
 ### 后台监控与提醒
 
@@ -59,6 +65,10 @@ GitHub 的 **Build native packages** 工作流同时上传命令行包与桌面�
 6. **备份全部聊天**：在“备份与还原”点击“备份全部聊天”，无需先扫描或勾选，不受搜索筛选和单次 200 条修复上限影响。备份当前数据目录中 `sessions/`、`archived_sessions/` 的全部原始 JSONL、存在的 `session_index.jsonl` / `history.jsonl`，以及检测到的全部 `state_数字.sqlite`、`thread_history_数字.sqlite` 数据库快照。支持独立 SQLite 目录；多个候选库全部备份，无需选择其中一个。SQLite 快照使用备份 API 合入已提交的 WAL，并进行完整性检查；普通文件逐个核对 SHA-256。损坏的 JSONL 也会按原字节保留。备份不包含 `auth.json`、`config.toml`、项目文件及会话引用的外部附件。
 
 全量备份只写入新的 UUID 子目录，不修改原始聊天。目录保留原始会话层级，外部数据库放在 `external-sqlite/` 下；`manifest.json` 记录源路径、备份路径、文件大小、SHA-256 和完成状态。请先退出使用该数据目录的 Codex 桌面 / CLI / IDE 会话；复制后会再次核对文件集合、大小、时间戳及数据库 WAL，发现新增、删除或变化则标记失败。磁盘空间不足、权限不足、符号链接等错误均会明确报告，失败或意外中断的目录保留但不会显示“备份完成”。界面显示进度、完成数量和位置，可在列表中点击“打开此备份”。
+
+普通 `.jsonl` 和 Zstandard 压缩 `.jsonl.zst` 会话均支持扫描、浏览、正文搜索、Markdown 导出、测速及消耗分析。只读视图按相对逻辑路径选取副本：同目录普通版优先，`sessions/` 优先于 `archived_sessions/`；其余不同路径但 ID 相同的文件仍按重复 ID 规则处理。压缩文件不解压到磁盘，不因后缀变化误报数据库路径不一致；切换编码期间文件消失或变化会提示重新扫描。压缩会话不支持选中元数据修复，需先在 Codex 中打开并恢复为普通日志后再扫描。
+
+全量备份与恢复保留**全部普通及压缩副本的原始字节**，不对其解压、重新压缩或去重，损坏压缩包也原样保留；空间体检按全部副本的实际磁盘大小统计。旧版备份不会自动补齐当时遗漏的压缩文件，更新后建议重新执行一次全量备份。搜索与统计的单文件 128 MB、单次 512 MB 上限按磁盘大小与解压后大小的较大值计量，缓存复用遵守同一上限；压缩内容仍受单行 16 MB 和解压窗口 128 MB 限制。读取前检查原生 Zstandard 的截断校验能力，不可靠的旧 Node 环境明确拒绝压缩读取；本次已用桌面内置 Electron 44.5.1 / Node 24.21.0 验证，未修改系统 Node。
 
 已完成的全量备份提供“校验并预览恢复”：逐文件校验 SHA-256、大小、格式及数据库完整性，显示替换、补回和移出当前文件的数量与前 100 项明细。预览有效期 10 分钟；配置、备份或目标数据变化后拒绝执行。点击“保存当前资料并恢复”，退出使用该目录的全部 Codex 桌面 / CLI / IDE 会话后，通过系统确认执行。仅支持备份原始数据目录及当前配置对应的 SQLite 目录；SQLite 子目录缺失时，可在校验实际父路径后补回目录和数据库，断开的链接或非目录父路径会拒绝恢复。跨机器、路径迁移和跨版本数据库兼容性未验证。
 
@@ -85,6 +95,8 @@ GitHub 的 **Build native packages** 工作流同时上传命令行包与桌面�
 GitHub 调研参考：[ccusage](https://github.com/ccusage/ccusage) 支持 Codex 本地用量分析；[LLMPerf](https://github.com/ray-project/llmperf) 和 [LLMeter](https://github.com/awslabs/llmeter) 支持通过 API 主动测试延迟与吞吐。本功能参考本地日志分析方式自行实现，不包含这些项目的代码或依赖。输出计数口径见 [OpenAI 官方说明](https://developers.openai.com/api/docs/guides/token-counting#understand-output-token-counts)。Chrome 插件与本地额度 CLI 的功能保持原样。
 
 2026-10-11 核对上游：[CodexBar v0.74.0](https://github.com/steipete/CodexBar/releases/tag/v0.74.0) 已加入会话吞吐与性能详情，其近期更新也修复了恢复会话后的计数重置与新旧记录镜像统计；[ccusage v20.0.28](https://github.com/ccusage/ccusage/releases/tag/v20.0.28) 最新版本主要修复发布流程，此前更新包含来源分类、会话筛选和日期范围扫描。LLMPerf 最近提交为 2024-12-09，LLMeter 最近提交为 2026-09-04；本轮没有自 10 月 7 日调研后的新增提交可直接用于本地测速。本项目借鉴统计边界，自行实现新记录兼容、来源筛选和内存缓存，不引入这些工具或主动 API 压测。新记录结构依据 [Codex 协议源码](https://github.com/openai/codex/blob/main/codex-rs/protocol/src/protocol.rs) 核对。
+
+2026-10-28 再次核对上游：[ccusage v20.0.33](https://github.com/ccusage/ccusage/releases/tag/v20.0.33) 新增压缩日志读取，[v20.0.45](https://github.com/ccusage/ccusage/releases/tag/v20.0.45) 修复重复首响应快照，[CodexBar v0.82.0](https://github.com/steipete/CodexBar/releases/tag/v0.82.0) 完善固定 30 天窗口的使用节奏。本轮据此补充压缩日志读取、逻辑副本去重、原样全量备份恢复及桌面额度节奏；隔离数据验证现有统计已能对重复首响应只计一次，零快照不导致真实首响应丢失，未额外引入时间启发式或第三方统计实现。上游工具未作为项目依赖，也未增加主动 API 测速。
 
 ### 本地用量消耗分析与空间体检
 
