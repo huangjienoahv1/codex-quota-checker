@@ -486,10 +486,25 @@ class HistoryService {
       try {
         for (const item of items) {
           if (item.duplicate || item.malformed) throw new Error('重复 ID 或损坏会话不能修复：' + item.title);
-          const complete = await readRecords(item.file, () => {});
-          if (complete.errors) throw new Error('完整会话中存在损坏记录，不能修复：' + item.title);
           const stat = await regularFile(item.file, this.home);
-          if (stat.size !== item.stat.size || stat.mtimeMs !== item.stat.mtimeMs) throw new Error('会话已变化，请重新扫描：' + item.title);
+          if (stat.size !== item.stat.size || stat.mtimeMs !== item.stat.mtimeMs || stat.ctimeMs !== item.stat.ctimeMs || stat.ino !== item.stat.ino) {
+            throw new Error('会话已变化，请重新扫描：' + item.title);
+          }
+          // 扫描只读前 300 行；真正修复必须从完整日志取得用户消息与上下文，不能把扫描截断当作字段缺失。
+          const verified = { ...item, firstUser: '', turn: null };
+          const complete = await readRecords(item.file, (record) => {
+            if (!verified.turn && record.type === 'turn_context') verified.turn = record.payload;
+            if (!verified.firstUser) {
+              const message = visibleMessage(record);
+              if (message?.role === 'user') verified.firstUser = message.text;
+            }
+          });
+          if (complete.errors) throw new Error('完整会话中存在损坏记录，不能修复：' + item.title);
+          const hash = await fileHash(item.file);
+          const after = await regularFile(item.file, this.home);
+          if (stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || stat.ctimeMs !== after.ctimeMs || stat.ino !== after.ino) {
+            throw new Error('验证期间会话发生变化，请重新扫描：' + item.title);
+          }
           const row = db.prepare('SELECT * FROM threads WHERE id = ?').get(item.id) || null;
           const move = Boolean(unarchive && path.relative(this.home, item.file).split(path.sep)[0] === 'archived_sessions');
           const target = move ? path.join(this.home, 'sessions', path.relative(path.join(this.home, 'archived_sessions'), item.file)) : item.file;
@@ -498,17 +513,17 @@ class HistoryService {
           const changes = {};
           if (row && row.model_provider !== context.provider) changes.model_provider = context.provider;
           if (row && row.rollout_path !== target) changes.rollout_path = target;
-          if (row?.has_user_event === 0 && item.firstUser) changes.has_user_event = 1;
+          if (row?.has_user_event === 0 && verified.firstUser) changes.has_user_event = 1;
           if (row && unarchive && row.archived) {
             changes.archived = 0;
             if (this.scanContext.columns.some((col) => col.name === 'archived_at')) changes.archived_at = null;
           }
-          const insert = row ? null : this.rowFor(item, { ...context, columns: this.scanContext.columns }, unarchive);
+          const insert = row ? null : this.rowFor(verified, { ...context, columns: this.scanContext.columns }, unarchive);
           if (insert) insert.rollout_path = target;
           const indexBefore = context.index.filter((line) => line.record?.id === item.id).map((line) => line.raw);
           entries.push({ key: item.key, id: item.id, title: item.title, file: item.file, target, move,
             providerChange: (item.meta.model_provider || DEFAULT_PROVIDER) !== context.provider,
-            hash: await fileHash(item.file), rowBefore: row, changes, insert, indexBefore,
+            hash, rowBefore: row, changes, insert, indexBefore,
             fileTimes: { atime: stat.atimeMs, mtime: stat.mtimeMs, mode: stat.mode },
             indexAdd: !indexBefore.length ? { id: item.id, thread_name: item.title, updated_at: new Date(item.stat.mtimeMs).toISOString() } : null });
         }
@@ -864,7 +879,7 @@ class HistoryService {
 
   applyFullRestore(token) { return this.exclusive(() => require('./full-restore').applyFullRestore(this, token)); }
 
-  /** 条件还原只撤销本次涉及的行及索引，不用整库快照覆盖后续新增聊天。 */
+  /** 条件还原只撤销本次涉及的行及索引；写前记录撤销副本，异常或中断后由备份页提示人工处理。 */
   async restore(id) {
     return this.exclusive(async () => {
       const { directory, manifest } = await this.backupManifest(id);
@@ -878,6 +893,7 @@ class HistoryService {
       let indexReplaced = false;
       let indexWrittenHash;
       let committed = false;
+      let undoStarted = false;
       let preserveRollback = false;
       const rollbackFiles = new Set();
       try {
@@ -897,13 +913,30 @@ class HistoryService {
           const indexNow = lines.filter((line) => line.record?.id === entry.id).map((line) => line.raw);
           if (json(indexNow) !== json(entry.indexAfter)) throw new Error('选中记录的侧边栏索引已变化，不能还原。');
         }
+        // 撤销同样是跨文件写操作。先保存索引及写前日志，再替换正文；中断后不能仍显示“可还原”。
+        const indexBackup = indexOriginal === null ? null : 'undo-index-' + crypto.randomUUID() + '.jsonl';
+        if (indexBackup) {
+          const file = path.join(directory, indexBackup);
+          await fsp.writeFile(file, indexOriginal, { mode: 0o600, flag: 'wx' });
+          staged.push(file); rollbackFiles.add(file);
+        }
+        manifest.status = 'prepared';
+        manifest.undo = { createdAt: new Date().toISOString(), indexBackup, indexHash: digest(indexOriginal || ''), entries: [] };
+        undoStarted = true;
+        await this.saveManifest(directory, manifest);
         // 为还原自身保留修复后副本，若后续文件/数据库操作失败可回到还原前。
         for (const entry of manifest.entries) {
           const rollback = entry.target + '.quota-undo-' + crypto.randomUUID() + '.tmp';
           await fsp.copyFile(entry.target, rollback, fs.constants.COPYFILE_EXCL);
           staged.push(rollback);
           rollbackFiles.add(rollback);
+          if (await fileHash(rollback) !== entry.afterHash || await fileHash(entry.target) !== entry.afterHash) {
+            throw new Error('撤销准备期间会话发生变化，已拒绝覆盖：' + entry.title);
+          }
+          manifest.undo.entries.push({ file: entry.file, target: entry.target, rollback });
+          await this.saveManifest(directory, manifest);
           const original = await fsp.readFile(path.join(directory, entry.backupFile));
+          if (digest(original) !== entry.hash) throw new Error('撤销准备期间备份发生变化，已停止：' + entry.title);
           await fsp.mkdir(path.dirname(entry.file), { recursive: true });
           await safeDestination(entry.file, this.home);
           const temp = await stageBuffer(entry.file, original, (await fsp.stat(entry.target)).mode);
@@ -928,6 +961,7 @@ class HistoryService {
         db.exec('COMMIT'); committed = true;
         this.records.clear(); this.plan = null; this.scanContext = null;
         manifest.status = 'restored';
+        delete manifest.undo;
         await this.saveManifest(directory, manifest);
         this.records.clear(); this.plan = null;
         return { count: manifest.entries.length };
@@ -952,10 +986,19 @@ class HistoryService {
             }
             catch (failure) { failures.push(failure.message); }
           }
+          if (undoStarted) {
+            manifest.status = failures.length ? 'needs-attention' : 'applied';
+            manifest.undo.error = error.message;
+            manifest.undo.rollbackErrors = [...failures];
+            if (!failures.length) delete manifest.undo;
+            try { await this.saveManifest(directory, manifest); }
+            catch (failure) { failures.push('撤销状态保存失败：' + failure.message); }
+          }
         }
-        preserveRollback = failures.length > 0;
+        preserveRollback = committed || failures.length > 0;
         throw new Error((committed ? '还原已提交，但备份状态更新失败：' : '') + error.message +
-          (failures.length ? '\n自动回滚未完成，请保留备份：' + failures.join('；') : ''));
+          (failures.length ? '\n自动回滚未完成，请保留备份：' + failures.join('；') : '') +
+          (undoStarted ? '\n安全记录：' + directory : ''));
       } finally {
         db.close();
         for (const file of staged) {
