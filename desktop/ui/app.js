@@ -240,12 +240,14 @@ async function refresh(snapshot = null) {
       element('notice').hidden = false;
     }
     renderCredits();
-    if (result.monitor_error) { element('notice').textContent = result.monitor_error; element('notice').hidden = false; }
+    const notices = [!element('notice').hidden ? element('notice').textContent : '', result.monitor_error, result.account_record_error].filter(Boolean);
+    if (notices.length) { element('notice').textContent = notices.join('\n'); element('notice').hidden = false; }
     tick();
-    element('status').textContent = '数据仅在本机显示 · 额度以本次查询结果为准';
+    element('status').textContent = '查询快照仅保存在本机 · 额度以本次查询结果为准';
   } catch (error) {
     element('error').textContent = error.message;
     element('error').hidden = false;
+    if (result?.account_record_error) { element('notice').textContent = result.account_record_error; element('notice').hidden = false; }
     element('email').textContent = '未能获取账号信息';
     element('updated').textContent = '查询失败';
     element('feature-quota-status').textContent = '未能完成查询，请刷新';

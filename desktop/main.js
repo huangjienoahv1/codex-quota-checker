@@ -9,8 +9,10 @@ const CORE_PATH = app.isPackaged
   : path.join(__dirname, '..', 'local', 'codex-quota.js');
 const { queryQuota } = require(CORE_PATH);
 const { HistoryService } = require('./history-service');
+const { ProjectMembershipService } = require('./project-membership');
 const { createSpeedScanner } = require('./speed-service');
 const { MonitorService } = require('./monitor-service');
+const { AccountStore } = require('./account-store');
 const { createStatusReader, STATUS_URL } = require('./status-service');
 const readStatus = createStatusReader((url, options) => net.fetch(url, options));
 const scanSpeed = createSpeedScanner();
@@ -23,6 +25,9 @@ let pendingQuery = null;
 let history = null;
 let monitor = null;
 let monitorLoadError = null;
+let accounts = null;
+let accountRecordError = null;
+let lastQueryFailed = false;
 let tray = null;
 let refreshTimer = null;
 let reminderTimer = null;
@@ -60,6 +65,17 @@ function registerHistory() {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:notice', notice);
   });
   historyHandler('info', () => ({ home: history.home, backupRoot: history.backupRoot }));
+  const projects = new ProjectMembershipService(history);
+  historyHandler('project-inspect', (options) => history.exclusive(() => projects.inspect(options)));
+  historyHandler('project-preview', (ids) => history.exclusive(() => projects.preview(ids)));
+  historyHandler('project-apply', async (token) => {
+    if (!(await confirmHistoryWrite('修复所选聊天的项目归属'))) return { canceled: true };
+    return history.exclusive(() => projects.apply(token));
+  });
+  historyHandler('project-restore', async (id) => {
+    if (!(await confirmHistoryWrite('撤销项目归属修复'))) return { canceled: true };
+    return history.exclusive(() => projects.restore(id));
+  });
   historyHandler('choose-home', async () => {
     const result = await dialog.showOpenDialog(mainWindow, { title: '选择 Codex 数据目录（包含 sessions 的 .codex 文件夹）', properties: ['openDirectory'] });
     return result.canceled ? null : history.setHome(result.filePaths[0]);
@@ -171,9 +187,15 @@ function createWindow() {
 function refreshQuota() {
   if (!pendingQuery) {
     const requestedGeneration = generation;
-    pendingQuery = queryQuota({ includeFeatures: true })
+    pendingQuery = queryQuota({ includeFeatures: true, includeIdentity: true })
       .then(async (data) => {
         const result = { ...data, fetchedAt: Date.now() };
+        accountRecordError = null;
+        try { accounts.record(result); }
+        catch (error) {
+          accountRecordError = '账号记录保存失败：' + error.message;
+          result.account_record_error = accountRecordError;
+        }
         if (requestedGeneration === generation) {
           try { await monitor.observe(result); }
           catch (error) { result.monitor_error = '通知或监控检查点保存失败：' + error.message; }
@@ -187,6 +209,7 @@ function refreshQuota() {
       })
       .catch((error) => ({ usage_error: error.message }))
       .then((result) => {
+        lastQueryFailed = Boolean(result.usage_error);
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update', result);
         return result;
       })
@@ -246,6 +269,17 @@ if (!app.requestSingleInstanceLock()) {
     }
   });
   app.whenReady().then(async () => {
+    accounts = new AccountStore(path.join(app.getPath('userData'), 'quota-records.sqlite'));
+    ipcMain.handle('quota:accounts', (event) => {
+      checkSender(event);
+      try { return { ok: true, data: accounts.list(), recordError: accountRecordError, lastQueryFailed }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    });
+    ipcMain.handle('quota:account-history', (event, key, before) => {
+      checkSender(event);
+      try { return { ok: true, data: accounts.history(key, before) }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    });
     monitor = new MonitorService(path.join(app.getPath('userData'), 'monitor-settings.json'), async (title, body) => {
       if (!Notification.isSupported()) throw new Error('当前系统不支持桌面通知');
       const notification = new Notification({ title, body, icon: path.join(__dirname, 'assets', 'icon.png') });
@@ -288,5 +322,5 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
   });
   app.on('window-all-closed', () => { if (!tray) app.quit(); });
-  app.on('before-quit', () => { quitting = true; clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); });
+  app.on('before-quit', () => { quitting = true; clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); accounts?.close(); });
 }

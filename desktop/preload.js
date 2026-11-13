@@ -5,6 +5,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 // 只暴露固定动作，不把文件、凭据或任意 IPC 能力交给页面。
 contextBridge.exposeInMainWorld('quotaApp', {
   refresh: () => ipcRenderer.invoke('quota:refresh'),
+  accounts: () => ipcRenderer.invoke('quota:accounts'),
+  accountHistory: (key, before = null) => ipcRenderer.invoke('quota:account-history', key, before),
   openUsage: () => ipcRenderer.invoke('quota:open-usage'),
   serviceStatus: () => ipcRenderer.invoke('quota:service-status'),
   openStatus: () => ipcRenderer.invoke('quota:open-status'),
@@ -27,6 +29,10 @@ contextBridge.exposeInMainWorld('historyApp', {
   chooseHome: () => ipcRenderer.invoke('history:choose-home'),
   chooseDatabase: () => ipcRenderer.invoke('history:choose-database'),
   scan: () => ipcRenderer.invoke('history:scan'),
+  inspectProjects: (options) => ipcRenderer.invoke('history:project-inspect', options),
+  previewProjects: (ids) => ipcRenderer.invoke('history:project-preview', ids),
+  applyProjects: (token) => ipcRenderer.invoke('history:project-apply', token),
+  restoreProjects: (id) => ipcRenderer.invoke('history:project-restore', id),
   speed: (options) => ipcRenderer.invoke('history:speed', options),
   usage: (options) => ipcRenderer.invoke('history:usage', options),
   search: (query) => ipcRenderer.invoke('history:search', query),

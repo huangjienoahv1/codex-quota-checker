@@ -341,9 +341,10 @@ async function pauseIfInteractiveSeaLaunch() {
 /**
  * 读取本机凭据并查询额度与重置卡，供命令行和桌面主进程共用。
  * 返回 Codex 原始数据、可选的规范化 ChatGPT 功能额度及各自错误；不返回凭据。
+ * includeIdentity 仅供桌面记录使用，返回用户与账户组合的哈希，不返回 JWT 内容。
  * 凭据缺失直接抛错，各接口独立校验；CLI 默认不查询 ChatGPT 功能额度。
  */
-async function queryQuota({ includeFeatures = false } = {}) {
+async function queryQuota({ includeFeatures = false, includeIdentity = false } = {}) {
   const auth = readCodexAuth();
   if (!auth || !auth.tokens || !auth.tokens.access_token) {
     throw new Error(MSG_NO_OAUTH);
@@ -382,6 +383,21 @@ async function queryQuota({ includeFeatures = false } = {}) {
       if (key === 'features') delete output.features;
     }
   });
+  // 桌面记录按用户和工作空间隔离；JWT 仅用于本机分组，不代替服务端认证。
+  if (includeIdentity) {
+    let subject = null;
+    for (const token of [auth.tokens.id_token, auth.tokens.access_token]) {
+      if (typeof token !== 'string') continue;
+      try {
+        const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+        if (typeof claims.sub === 'string' && claims.sub) { subject = claims.sub; break; }
+      } catch { /* 不可解析的凭据不提供分组依据，查询认证仍由官方接口处理。 */ }
+    }
+    const email = !output.usage_error && typeof output.usage?.email === 'string' ? output.usage.email.trim().toLowerCase() : null;
+    const user = subject ? ['subject', subject] : email ? ['email', email] : null;
+    output.identityKey = user && auth.tokens.account_id
+      ? require('node:crypto').createHash('sha256').update(JSON.stringify([auth.tokens.account_id, user])).digest('hex') : null;
+  }
   return output;
 }
 

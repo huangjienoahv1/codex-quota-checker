@@ -1,0 +1,161 @@
+'use strict';
+
+/** 独立账号快照库：仅持久化白名单字段，不保存凭据、完整响应或原始错误正文。 */
+const fs = require('node:fs');
+const { DatabaseSync } = require('node:sqlite');
+const SECOND_MS = 1000;
+const MAX_TEXT_LENGTH = 160;
+const PAGE_SIZE = 20;
+const FORMAT_VERSION = 1;
+const STATE = Object.freeze({ OK: 'ok', ERROR: 'error' });
+const AVAILABLE = 'available';
+const text = (value) => typeof value === 'string' ? value.trim().slice(0, MAX_TEXT_LENGTH) : '';
+const validTime = (value) => Number.isFinite(value) && value > 0 && value <= 8640000000000000 ? value : null;
+
+/** 可选模型窗口损坏不能当成成功的空列表，否则会清掉上次成功快照。 */
+function validUsage(usage) {
+  const validWindows = (limits, requireWindow) => {
+    if (!limits || typeof limits !== 'object' || Array.isArray(limits)) return false;
+    const windows = [limits.primary_window, limits.secondary_window];
+    if (windows.some((win) => win != null && !Number.isFinite(win.used_percent))) return false;
+    return windows.some((win) => win != null) || (!requireWindow &&
+      typeof limits.allowed === 'boolean' && typeof limits.limit_reached === 'boolean');
+  };
+  if (!validWindows(usage?.rate_limit, false)) return false;
+  const extra = usage.additional_rate_limits;
+  return extra == null || (Array.isArray(extra) && extra.every((item) => validWindows(item?.rate_limit, true)));
+}
+
+function normalizeWindow(win, name, model = '') {
+  if (!win || !Number.isFinite(win.used_percent)) return null;
+  return { name, model, remaining: Math.max(0, Math.min(100, 100 - win.used_percent)),
+    windowSeconds: Number.isSafeInteger(win.limit_window_seconds) && win.limit_window_seconds > 0 ? win.limit_window_seconds : null,
+    resetAt: null };
+}
+
+/** 相对重置秒数在采集时转成绝对时刻，后续读取不能重新起算。 */
+function usageSnapshot(usage, fetchedAt) {
+  const windows = [];
+  const collect = (limits, model = '') => {
+    for (const [key, name] of [['primary_window', '短期窗口'], ['secondary_window', '长期窗口']]) {
+      const win = limits?.[key];
+      const item = normalizeWindow(win, name, model);
+      if (!item) continue;
+      item.resetAt = Number.isFinite(win.reset_at) ? validTime(win.reset_at * SECOND_MS) :
+        Number.isFinite(win.reset_after_seconds) && win.reset_after_seconds >= 0 ? validTime(fetchedAt + win.reset_after_seconds * SECOND_MS) : null;
+      windows.push(item);
+    }
+  };
+  collect(usage.rate_limit);
+  for (const extra of Array.isArray(usage.additional_rate_limits) ? usage.additional_rate_limits : []) {
+    collect(extra?.rate_limit, text(extra?.limit_name) || text(extra?.metered_feature) || '模型专属额度');
+  }
+  return { windows };
+}
+
+function cardsSnapshot(credits) {
+  return credits.credits.filter((card) => card.status === AVAILABLE).map((card) => ({
+    title: text(card.title) || '重置卡',
+    expiresAt: validTime(typeof card.expires_at === 'number' ? card.expires_at * SECOND_MS :
+      typeof card.expires_at === 'string' ? Date.parse(card.expires_at) : NaN),
+  })).sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
+}
+
+class AccountStore {
+  constructor(file) { this.file = file; this.db = null; }
+
+  /** SQLite 事务保证采集记录和最新成功指针同时写入，损坏库不自动重建。 */
+  open() {
+    if (this.db) return this.db;
+    let db;
+    try {
+      if (!fs.existsSync(this.file)) fs.closeSync(fs.openSync(this.file, 'wx', 0o600));
+      db = new DatabaseSync(this.file, { allowExtension: false });
+      db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000; PRAGMA synchronous = FULL;');
+      const version = db.prepare('PRAGMA user_version').get().user_version;
+      if (version !== 0 && version !== FORMAT_VERSION) throw new Error('账号记录版本不受支持，请使用兼容版本的程序。');
+      if (version === 0) {
+        db.exec(`BEGIN IMMEDIATE;
+          CREATE TABLE accounts (
+            key TEXT PRIMARY KEY, label TEXT NOT NULL, plan TEXT NOT NULL,
+            latest_id INTEGER, usage_id INTEGER, cards_id INTEGER
+          );
+          CREATE TABLE samples (
+            id INTEGER PRIMARY KEY, account_key TEXT NOT NULL REFERENCES accounts(key),
+            fetched_at INTEGER NOT NULL, usage_state TEXT NOT NULL, cards_state TEXT NOT NULL,
+            usage_json TEXT, cards_json TEXT
+          );
+          CREATE INDEX samples_account_id ON samples(account_key, id DESC);
+          PRAGMA user_version = ${FORMAT_VERSION};
+          COMMIT;`);
+      }
+      // 提前检查实际表结构；失败时不覆盖旧资料，也不伪装为空面板。
+      db.prepare('SELECT key, label, plan, latest_id, usage_id, cards_id FROM accounts LIMIT 0').all();
+      db.prepare('SELECT id, account_key, fetched_at, usage_state, cards_state, usage_json, cards_json FROM samples LIMIT 0').all();
+      this.db = db;
+      return db;
+    } catch (error) {
+      if (db) db.close();
+      throw new Error('账号记录库无法打开，原文件未重建：' + error.message);
+    }
+  }
+
+  record(result) {
+    if (!/^[a-f0-9]{64}$/.test(result.identityKey || '')) throw new Error('缺少稳定的用户或账户标识，本次未记录，已有账号数据保持不变。');
+    if (!validTime(result.fetchedAt)) throw new Error('采集时间无效，本次未记录。');
+    const db = this.open();
+    const key = result.identityKey;
+    const usageOk = !result.usage_error && validUsage(result.usage);
+    const cardsOk = !result.credits_error && Array.isArray(result.credits?.credits) && result.credits.credits.every((card) => card && typeof card.status === 'string');
+    const usage = usageOk ? JSON.stringify(usageSnapshot(result.usage, result.fetchedAt)) : null;
+    const cards = cardsOk ? JSON.stringify(cardsSnapshot(result.credits)) : null;
+    const label = usageOk ? text(result.usage.email) : '';
+    const plan = usageOk ? text(result.usage.plan_type) : '';
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('INSERT INTO accounts (key, label, plan) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING').run(key, label, plan);
+      const inserted = db.prepare(`INSERT INTO samples (account_key, fetched_at, usage_state, cards_state, usage_json, cards_json)
+        VALUES (?, ?, ?, ?, ?, ?)`).run(key, result.fetchedAt, usageOk ? STATE.OK : STATE.ERROR, cardsOk ? STATE.OK : STATE.ERROR, usage, cards);
+      const id = Number(inserted.lastInsertRowid);
+      db.prepare(`UPDATE accounts SET latest_id = ?, usage_id = CASE WHEN ? THEN ? ELSE usage_id END,
+        cards_id = CASE WHEN ? THEN ? ELSE cards_id END,
+        label = CASE WHEN ? != '' THEN ? ELSE label END,
+        plan = CASE WHEN ? THEN ? ELSE plan END WHERE key = ?`).run(id, Number(Boolean(usageOk)), id, Number(cardsOk), id, label, label, Number(Boolean(usageOk)), plan, key);
+      db.exec('COMMIT');
+      return id;
+    } catch (error) {
+      db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  list() {
+    return this.open().prepare(`SELECT a.key, a.label, a.plan, s.fetched_at AS lastAttemptAt,
+      s.usage_state AS usageState, s.cards_state AS cardsState,
+      u.fetched_at AS usageFetchedAt, u.usage_json AS usageJson,
+      c.fetched_at AS cardsFetchedAt, c.cards_json AS cardsJson
+      FROM accounts a JOIN samples s ON s.id = a.latest_id
+      LEFT JOIN samples u ON u.id = a.usage_id LEFT JOIN samples c ON c.id = a.cards_id
+      ORDER BY s.id DESC`).all().map((row) => {
+      const { usageJson, cardsJson, ...account } = row;
+      return { ...account, usage: usageJson === null ? null : JSON.parse(usageJson), cards: cardsJson === null ? null : JSON.parse(cardsJson) };
+    });
+  }
+
+  /** 游标只控制同账号记录的分页，不能拼接 SQL 或路径。 */
+  history(key, before = null) {
+    if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) ||
+        (before !== null && (!Number.isSafeInteger(before) || before <= 0))) throw new Error('账号或分页参数无效。');
+    const rows = this.open().prepare(`SELECT id, fetched_at AS fetchedAt, usage_state AS usageState,
+      cards_state AS cardsState, usage_json AS usageJson, cards_json AS cardsJson
+      FROM samples WHERE account_key = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?`).all(key, before, before, PAGE_SIZE + 1);
+    const hasMore = rows.length > PAGE_SIZE;
+    const items = rows.slice(0, PAGE_SIZE).map(({ usageJson, cardsJson, ...row }) => ({ ...row,
+      usage: usageJson === null ? null : JSON.parse(usageJson), cards: cardsJson === null ? null : JSON.parse(cardsJson) }));
+    return { items, next: hasMore ? items[items.length - 1].id : null };
+  }
+
+  close() { if (this.db) { this.db.close(); this.db = null; } }
+}
+
+module.exports = { AccountStore };

@@ -28,8 +28,10 @@
       "package.json",
       "assets/icon.png",
       "history-service.js",
+      "project-membership.js",
       "speed-service.js",
       "monitor-service.js",
+      "account-store.js",
       "status-service.js",
       "history-tools.js",
       "full-restore.js"
