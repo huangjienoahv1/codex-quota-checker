@@ -6,7 +6,7 @@ const { DatabaseSync } = require('node:sqlite');
 const SECOND_MS = 1000;
 const MAX_TEXT_LENGTH = 160;
 const PAGE_SIZE = 20;
-const FORMAT_VERSION = 1;
+const FORMAT_VERSION = 2;
 const STATE = Object.freeze({ OK: 'ok', ERROR: 'error' });
 const AVAILABLE = 'available';
 const text = (value) => typeof value === 'string' ? value.trim().slice(0, MAX_TEXT_LENGTH) : '';
@@ -73,11 +73,11 @@ class AccountStore {
       db = new DatabaseSync(this.file, { allowExtension: false });
       db.exec('PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 3000; PRAGMA synchronous = FULL;');
       const version = db.prepare('PRAGMA user_version').get().user_version;
-      if (version !== 0 && version !== FORMAT_VERSION) throw new Error('账号记录版本不受支持，请使用兼容版本的程序。');
+      if (![0, 1, FORMAT_VERSION].includes(version)) throw new Error('账号记录版本不受支持，请使用兼容版本的程序。');
       if (version === 0) {
         db.exec(`BEGIN IMMEDIATE;
           CREATE TABLE accounts (
-            key TEXT PRIMARY KEY, label TEXT NOT NULL, plan TEXT NOT NULL,
+            key TEXT PRIMARY KEY, label TEXT NOT NULL, alias TEXT NOT NULL DEFAULT '', plan TEXT NOT NULL,
             latest_id INTEGER, usage_id INTEGER, cards_id INTEGER
           );
           CREATE TABLE samples (
@@ -89,8 +89,13 @@ class AccountStore {
           PRAGMA user_version = ${FORMAT_VERSION};
           COMMIT;`);
       }
+      if (version === 1) {
+        db.prepare('SELECT key, label, plan, latest_id, usage_id, cards_id FROM accounts LIMIT 0').all();
+        db.prepare('SELECT id, account_key, fetched_at, usage_state, cards_state, usage_json, cards_json FROM samples LIMIT 0').all();
+        db.exec(`BEGIN IMMEDIATE; ALTER TABLE accounts ADD COLUMN alias TEXT NOT NULL DEFAULT ''; PRAGMA user_version = ${FORMAT_VERSION}; COMMIT;`);
+      }
       // 提前检查实际表结构；失败时不覆盖旧资料，也不伪装为空面板。
-      db.prepare('SELECT key, label, plan, latest_id, usage_id, cards_id FROM accounts LIMIT 0').all();
+      db.prepare('SELECT key, label, alias, plan, latest_id, usage_id, cards_id FROM accounts LIMIT 0').all();
       db.prepare('SELECT id, account_key, fetched_at, usage_state, cards_state, usage_json, cards_json FROM samples LIMIT 0').all();
       this.db = db;
       return db;
@@ -108,7 +113,8 @@ class AccountStore {
     const usageOk = !result.usage_error && validUsage(result.usage);
     const cardsOk = !result.credits_error && Array.isArray(result.credits?.credits) && result.credits.credits.every((card) => card && typeof card.status === 'string');
     const usage = usageOk ? JSON.stringify(usageSnapshot(result.usage, result.fetchedAt)) : null;
-    const cards = cardsOk ? JSON.stringify(cardsSnapshot(result.credits)) : null;
+    const cards = cardsOk ? JSON.stringify({ items: cardsSnapshot(result.credits), availableCount:
+      Number.isSafeInteger(result.credits.available_count) && result.credits.available_count >= 0 ? result.credits.available_count : result.credits.credits.filter((card) => card.status === AVAILABLE).length }) : null;
     const label = usageOk ? text(result.usage.email) : '';
     const plan = usageOk ? text(result.usage.plan_type) : '';
     db.exec('BEGIN IMMEDIATE');
@@ -130,7 +136,7 @@ class AccountStore {
   }
 
   list() {
-    return this.open().prepare(`SELECT a.key, a.label, a.plan, s.fetched_at AS lastAttemptAt,
+    return this.open().prepare(`SELECT a.key, a.label, a.alias, a.plan, s.fetched_at AS lastAttemptAt,
       s.usage_state AS usageState, s.cards_state AS cardsState,
       u.fetched_at AS usageFetchedAt, u.usage_json AS usageJson,
       c.fetched_at AS cardsFetchedAt, c.cards_json AS cardsJson
@@ -138,7 +144,7 @@ class AccountStore {
       LEFT JOIN samples u ON u.id = a.usage_id LEFT JOIN samples c ON c.id = a.cards_id
       ORDER BY s.id DESC`).all().map((row) => {
       const { usageJson, cardsJson, ...account } = row;
-      return { ...account, usage: usageJson === null ? null : JSON.parse(usageJson), cards: cardsJson === null ? null : JSON.parse(cardsJson) };
+      return { ...account, usage: usageJson === null ? null : JSON.parse(usageJson), ...decodeCards(cardsJson) };
     });
   }
 
@@ -151,11 +157,23 @@ class AccountStore {
       FROM samples WHERE account_key = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?`).all(key, before, before, PAGE_SIZE + 1);
     const hasMore = rows.length > PAGE_SIZE;
     const items = rows.slice(0, PAGE_SIZE).map(({ usageJson, cardsJson, ...row }) => ({ ...row,
-      usage: usageJson === null ? null : JSON.parse(usageJson), cards: cardsJson === null ? null : JSON.parse(cardsJson) }));
+      usage: usageJson === null ? null : JSON.parse(usageJson), ...decodeCards(cardsJson) }));
     return { items, next: hasMore ? items[items.length - 1].id : null };
   }
 
   close() { if (this.db) { this.db.close(); this.db = null; } }
+
+  rename(key, alias) {
+    if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || typeof alias !== 'string' || alias.trim().length > MAX_TEXT_LENGTH || /[\x00-\x1f\x7f]/.test(alias)) throw new Error('账号别名无效，最多 160 字，不支持控制字符。');
+    if (!this.open().prepare('UPDATE accounts SET alias = ? WHERE key = ?').run(alias.trim(), key).changes) throw new Error('账号记录不存在，请重新读取。');
+  }
+}
+
+/** 兼容旧版本的数组快照，保留官方可能大于明细条数的可用总数。 */
+function decodeCards(raw) {
+  const data = raw === null ? null : JSON.parse(raw);
+  return { cards: data === null ? null : Array.isArray(data) ? data : data.items,
+    cardsAvailableCount: data === null ? null : Array.isArray(data) ? data.length : data.availableCount };
 }
 
 module.exports = { AccountStore };

@@ -9,6 +9,7 @@
   let selected = new Set();
   let plan = null;
   let fullPlan = null;
+  let logPlan = null;
   let bodyMatches = null;
   let bodyQuery = '';
   const MAX_HIGHLIGHTS = 1000;
@@ -17,8 +18,37 @@
   let shown = PAGE_SIZE;
   let viewRevision = 0;
   let operationView = null;
+  let operationKind = null;
   const historyViews = ['browse', 'projects', 'repair', 'backups'];
-  const controls = ['history-scan', 'history-repair-scan', 'history-go-repair', 'history-source', 'history-database', 'history-watch', 'history-preview', 'history-apply', 'history-export', 'history-backups', 'history-backup-all', 'history-select-all', 'history-unarchive', 'history-body-mode', 'history-body-search', 'history-search', 'history-filter', 'full-restore-apply'];
+  const controls = ['history-scan', 'history-repair-scan', 'history-go-repair', 'history-source', 'history-database', 'history-watch', 'history-preview', 'history-apply', 'history-export', 'history-backups', 'history-backup-all', 'history-select-all', 'history-unarchive', 'history-body-mode', 'history-body-search', 'history-search', 'history-filter', 'full-restore-apply',
+    'history-range', 'history-from', 'history-to', 'history-scope', 'history-scan-mode', 'history-clear-selection', 'history-go-backup',
+    'history-backup-mode', 'history-backup-from', 'history-backup-to', 'history-backup-name', 'history-log-preview', 'history-log-create',
+    'history-backup-range', 'history-backup-filter-from', 'history-backup-filter-to', 'history-backup-kind', 'history-backup-status', 'history-backup-query', 'history-backup-filter', 'history-backup-reset'];
+
+  const dateText = (date) => [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
+  const sizeText = (bytes) => (bytes / (1024 * 1024)).toLocaleString('zh-CN', { maximumFractionDigits: 2 }) + ' MB';
+
+  function presetRange(select, from, to) {
+    const value = el(select).value;
+    if (value === 'custom') return;
+    if (value === 'all') { el(from).value = ''; el(to).value = ''; return; }
+    const end = new Date(), start = new Date(end);
+    start.setDate(start.getDate() - Number(value) + 1);
+    el(from).value = dateText(start); el(to).value = dateText(end);
+  }
+
+  function rangeOptions(from, to) {
+    const start = el(from).value, end = el(to).value;
+    if (!start || !end) throw new Error('请选择完整的开始和结束日期。');
+    if (start > end) throw new Error('开始日期不能晚于结束日期。');
+    return { from: start, to: end };
+  }
+
+  function updateRangeControls() {
+    for (const id of ['history-from', 'history-to']) el(id).disabled = busy || el('history-range').value === 'all';
+    for (const id of ['history-backup-from', 'history-backup-to']) el(id).disabled = busy || el('history-backup-mode').value === 'selected';
+    for (const id of ['history-backup-filter-from', 'history-backup-filter-to']) el(id).disabled = busy || el('history-backup-range').value === 'all';
+  }
 
   /** 子页签只切换可见区域，保留搜索、勾选、日期及预览，不触发 IPC。 */
   function showHistoryView(view, focus = false) {
@@ -31,13 +61,18 @@
     }
     const notice = el('history-message');
     notice.hidden = !notice.textContent || (notice.dataset.view !== 'shared' && notice.dataset.view !== view);
+    el('history-operation-progress').hidden = !busy || !operationKind || operationView !== view;
     if (focus) el('history-tab-' + view).focus();
   }
 
   function updateSelectionActions() {
     const empty = selected.size === 0;
     el('history-repair-selection').textContent = empty ? '尚未选择聊天' : `已选择 ${selected.size} 条聊天`;
-    for (const id of ['history-preview', 'history-export', 'history-go-repair']) el(id).disabled = busy || empty;
+    for (const id of ['history-preview', 'history-export', 'history-go-repair', 'history-clear-selection', 'history-go-backup']) el(id).disabled = busy || empty;
+    el('history-backup-selection').textContent = empty ? '聊天浏览中尚未选择记录' : `聊天浏览中已选 ${selected.size} 条聊天`;
+    el('history-log-preview').disabled = busy || (el('history-backup-mode').value === 'selected' && empty);
+    el('history-log-create').disabled = busy || !logPlan;
+    el('history-body-search').disabled = busy || records.length === 0;
     el('history-apply').disabled = busy || !plan;
     el('full-restore-apply').disabled = busy || !fullPlan;
   }
@@ -56,18 +91,20 @@
     el('history-message').hidden = !text || (view !== 'shared' && view !== el('history-panel').dataset.historyView);
   }
 
-  function invalidatePlan() { plan = null; fullPlan = null; el('history-plan').hidden = true; el('full-restore-plan').hidden = true; updateSelectionActions(); }
+  function invalidatePlan() { plan = null; fullPlan = null; logPlan = null; el('history-plan').hidden = true; el('full-restore-plan').hidden = true; el('history-log-plan').hidden = true; updateSelectionActions(); }
 
   /** 操作期间禁用入口并让出渲染时间；错误明确显示，取消不当作成功。 */
-  async function work(action, progress, view = el('history-panel').dataset.historyView) {
+  async function work(action, progress, view = el('history-panel').dataset.historyView, kind = null) {
     if (busy) return;
     busy = true;
     operationView = view;
+    operationKind = kind;
+    el('history-operation-progress').hidden = true;
     controls.forEach((id) => { el(id).disabled = true; });
     message(progress);
     try { await action(); }
     catch (error) { message(error.message, true); }
-    finally { busy = false; operationView = null; controls.forEach((id) => { el(id).disabled = false; }); updateSelectionActions(); }
+    finally { busy = false; operationView = null; operationKind = null; el('history-operation-progress').hidden = true; controls.forEach((id) => { el(id).disabled = false; }); updateRangeControls(); updateSelectionActions(); }
   }
 
   function filtered() {
@@ -157,7 +194,9 @@
   }
 
   async function scan() {
-    renderScan(await call('scan'));
+    const options = { scope: el('history-scope').value, mode: el('history-scan-mode').value,
+      ...(el('history-range').value === 'all' ? {} : rangeOptions('history-from', 'history-to')) };
+    renderScan(await call('scan', options));
     el('switch-notice').hidden = true;
   }
 
@@ -169,22 +208,36 @@
     el('history-home').textContent = result.home;
     el('history-provider').textContent = '当前供应商：' + result.provider;
     const warnings = el('history-warnings'); warnings.replaceChildren();
-    const notes = ['元数据扫描每个文件前 300 行；浏览和导出读取完整文件。诊断提示不等于已确认 Codex 侧边栏隐藏。',
+    const notes = ['快速扫描优先读取首行与索引，详细诊断读取前 300 行；浏览、导出及修复验证按需读取完整文件。诊断提示不等于已确认 Codex 侧边栏隐藏。',
       '状态库：' + (result.dbPath || '未选定或不存在'), ...result.warnings];
     notes.forEach((text) => { const item = document.createElement('li'); item.textContent = text; warnings.append(item); });
     el('history-diagnostics').hidden = false;
     renderList();
-    message(`扫描完成，共 ${records.length} 条本地记录。未修改任何文件。`);
+    const summary = result.summary;
+    message(`扫描完成，共 ${records.length} 条本地记录。` + (summary ? `耗时 ${(summary.elapsedMs / 1000).toFixed(1)} 秒，跳过范围外 ${summary.skipped} 个文件，复用 ${summary.reused} 个未变化文件。` : '') + '未修改任何文件。');
   }
 
   async function backups() {
-    const list = await call('backups');
+    const options = { kind: el('history-backup-kind').value, status: el('history-backup-status').value, query: el('history-backup-query').value,
+      ...(el('history-backup-range').value === 'all' ? {} : rangeOptions('history-backup-filter-from', 'history-backup-filter-to')) };
+    const list = await call('backups', options);
+    el('history-backup-count').textContent = `当前筛选 ${list.length} 份备份 · 合计 ${sizeText(list.reduce((sum, item) => sum + (item.bytes || 0), 0))}`;
     const root = el('history-backup-list'); root.replaceChildren();
-    if (!list.length) { const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '当前数据目录没有本工具生成的备份。'; root.append(empty); }
-    const labels = { applied: '已修复，可还原', restored: '已还原', prepared: '操作中断或状态未确认', 'rolled-back': '修复已回滚', 'needs-attention': '需要人工处理', 'undo-prepared': '撤销中断，需人工检查', invalid: '清单损坏', copying: '全量备份未完成', completed: '全量备份完成', failed: '全量备份失败，请勿用于恢复' };
+    if (!list.length) { const empty = document.createElement('p'); empty.className = 'hint'; empty.textContent = '当前筛选下没有备份，可重置筛选或创建备份。'; root.append(empty); }
+    const labels = { applied: '已修复，可还原', restored: '已还原', prepared: '操作中断或状态未确认', 'rolled-back': '修复已回滚', 'needs-attention': '需要人工处理', 'undo-prepared': '撤销中断，需人工检查', invalid: '清单损坏', copying: '备份未完成', completed: '备份完成', failed: '备份失败，请勿用于恢复' };
     list.forEach((backup) => {
       const row = document.createElement('div'); row.className = 'backup-row';
       const full = backup.kind === 'full';
+      if (backup.kind === 'logs') {
+        const text = document.createElement('span');
+        text.textContent = `${backup.name || '聊天日志备份'} · ${new Date(backup.createdAt).toLocaleString('zh-CN')} · ${backup.count} 个文件 · ${sizeText(backup.bytes)} · ${labels[backup.status] || backup.status}` +
+          (backup.range ? ` · 聊天日期 ${backup.range.from} 至 ${backup.range.to}` : ' · 按已选聊天');
+        const open = document.createElement('button'); open.className = 'small'; open.textContent = '打开日志备份';
+        open.addEventListener('click', () => work(async () => { await call('openBackup', backup.id); message('已打开原始日志备份；整库恢复请使用全量备份。'); }, '正在打开日志备份…'));
+        const verify = document.createElement('button'); verify.className = 'small'; verify.textContent = '校验备份'; verify.disabled = backup.status !== 'completed';
+        verify.addEventListener('click', () => work(async () => { const result = await call('verifyLogBackup', backup.id); message(`日志备份校验通过：${result.files} 个文件，${sizeText(result.bytes)}。`); }, '正在逐个校验日志备份的大小和 SHA-256…'));
+        row.append(text, open, verify); root.append(row); return;
+      }
       if (backup.kind === 'restore') {
         const note = document.createElement('span'); note.textContent = '全量恢复安全记录 · ' + backup.createdAt + ' · ' + backup.status;
         const open = document.createElement('button'); open.className = 'small'; open.textContent = '打开安全记录';
@@ -232,15 +285,68 @@
     else return;
     event.preventDefault(); showHistoryView(historyViews[next], true);
   });
-  updateSelectionActions();
+  function resetScan() {
+    records = []; selected.clear(); bodyMatches = null; bodyQuery = ''; viewRevision++;
+    invalidatePlan(); renderList(); el('history-view').replaceChildren(); el('history-diagnostics').hidden = true;
+    message('扫描范围已变更，请点击“扫描记录”载入指定范围。');
+  }
+
+  function resetBackupFilters() {
+    el('history-backup-range').value = 'all'; el('history-backup-kind').value = 'all';
+    el('history-backup-status').value = 'all'; el('history-backup-query').value = '';
+    presetRange('history-backup-range', 'history-backup-filter-from', 'history-backup-filter-to'); updateRangeControls();
+  }
+
+  presetRange('history-range', 'history-from', 'history-to');
+  el('history-backup-from').value = el('history-from').value; el('history-backup-to').value = el('history-to').value;
+  updateRangeControls(); updateSelectionActions();
+  el('history-range').addEventListener('change', () => { presetRange('history-range', 'history-from', 'history-to'); updateRangeControls(); resetScan(); });
+  for (const id of ['history-from', 'history-to']) el(id).addEventListener('change', () => { el('history-range').value = 'custom'; resetScan(); });
+  for (const id of ['history-scope', 'history-scan-mode']) el(id).addEventListener('change', resetScan);
+  el('history-clear-selection').addEventListener('click', () => { selected.clear(); invalidatePlan(); renderList(); });
+  el('history-go-backup').addEventListener('click', () => { el('history-backup-mode').value = 'selected'; invalidatePlan(); updateRangeControls(); });
+  for (const id of ['history-backup-mode', 'history-backup-from', 'history-backup-to']) el(id).addEventListener('change', () => { invalidatePlan(); updateRangeControls(); });
+  el('history-log-preview').addEventListener('click', () => work(async () => {
+    invalidatePlan();
+    const mode = el('history-backup-mode').value;
+    const options = mode === 'selected' ? { mode, keys: [...selected] } : { mode, ...rangeOptions('history-backup-from', 'history-backup-to') };
+    logPlan = await call('previewLogBackup', options);
+    el('history-log-summary').textContent = `${logPlan.count} 个原始日志文件，预计 ${sizeText(logPlan.bytes)}。` +
+      (logPlan.range ? `聊天日期：${logPlan.range.from} 至 ${logPlan.range.to}。` : '范围：聊天浏览中已选记录及其同路径副本。') +
+      `保存目录：${logPlan.backupRoot}。不包含聊天索引、数据库或登录凭据。预览有效期 10 分钟，尚未创建备份。`;
+    const list = el('history-log-files'); list.replaceChildren();
+    for (const file of logPlan.files) { const item = document.createElement('li'); item.textContent = file; list.append(item); }
+    if (logPlan.truncated) { const item = document.createElement('li'); item.textContent = '仅展示前 20 个文件；执行范围为上方全部文件数量。'; list.append(item); }
+    el('history-log-plan').hidden = false;
+    message('备份范围已确认，请核对文件数量和大小后创建。');
+  }, '正在只读统计日志备份范围…', 'backups'));
+  el('history-log-create').addEventListener('click', () => work(async () => {
+    if (!logPlan) throw new Error('请先预览日志备份范围。');
+    let result;
+    try { result = await call('backupLogs', logPlan.token, el('history-backup-name').value); }
+    catch (error) {
+      invalidatePlan();
+      let detail = '';
+      try { await backups(); } catch (failure) { detail = '；备份列表读取失败：' + failure.message; }
+      throw new Error(error.message + detail);
+    }
+    invalidatePlan(); resetBackupFilters();
+    let detail = '';
+    try { await backups(); } catch (error) { detail = '；备份列表读取失败：' + error.message; }
+    message(`日志备份完成：${result.files} 个文件，${sizeText(result.bytes)}。保存位置：${result.directory}。${detail}`);
+  }, '正在复制并校验所选聊天日志…', 'backups', 'backup'));
+  el('history-backup-range').addEventListener('change', () => { presetRange('history-backup-range', 'history-backup-filter-from', 'history-backup-filter-to'); updateRangeControls(); });
+  for (const id of ['history-backup-filter-from', 'history-backup-filter-to']) el(id).addEventListener('change', () => { el('history-backup-range').value = 'custom'; });
+  el('history-backup-filter').addEventListener('click', () => work(async () => { await backups(); message('已按备份创建时间、类型及状态筛选。'); }, '正在筛选本机备份…', 'backups'));
+  el('history-backup-reset').addEventListener('click', () => work(async () => { resetBackupFilters(); await backups(); message('已重置筛选并读取全部备份。'); }, '正在读取全部备份…', 'backups'));
   el('tab-history').addEventListener('click', async () => {
     if (!initialized) {
       try { const info = await call('info'); el('history-home').textContent = info.home; initialized = true; }
       catch (error) { message(error.message, true); }
     }
   });
-  el('history-scan').addEventListener('click', () => work(scan, '正在只读扫描会话与索引…'));
-  el('history-repair-scan').addEventListener('click', () => work(scan, '正在只读扫描会话与索引…'));
+  el('history-scan').addEventListener('click', () => work(scan, '正在只读扫描会话与索引…', 'browse', 'scan'));
+  el('history-repair-scan').addEventListener('click', () => work(scan, '正在只读扫描会话与索引…', 'repair', 'scan'));
   el('history-database').addEventListener('click', () => work(async () => {
     const result = await call('chooseDatabase');
     if (!result) { message('已取消选择状态库。'); return; }
@@ -323,9 +429,23 @@
     let detail = '';
     try { await backups(); } catch (listError) { detail = '；备份列表刷新失败：' + listError.message; }
     message(`全量备份完成：${result.count} 个会话文件，共 ${result.files} 个文件，${(result.bytes / (1024 * 1024)).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} MB。保存位置：${result.directory}${detail}`);
-  }, '正在备份全部聊天…'));
+  }, '正在备份全部聊天…', 'backups', 'backup'));
   window.historyApp.onBackupProgress((progress) => {
-    if (busy) message(progress.verifying ? '全部文件已复制，正在核对源数据是否变化…' : `正在备份全部聊天：${progress.completed} / ${progress.total} 个文件…`);
+    if (busy && operationKind === 'backup') {
+      message(progress.verifying ? '全部文件已复制，正在核对源数据是否变化…' : `正在备份聊天：${progress.completed} / ${progress.total} 个文件…`);
+      const bar = el('history-operation-progress'); bar.max = Math.max(1, progress.total); bar.value = progress.completed;
+      bar.hidden = operationView !== el('history-panel').dataset.historyView;
+    }
+  });
+  window.historyApp.onScanProgress((progress) => {
+    if (busy && operationKind === 'scan') {
+      message(progress.phase === 'listing' ? `正在检查日志范围，已发现 ${progress.discovered} 个文件，跳过 ${progress.skipped} 个范围外文件…` :
+        `正在读取日志：${progress.completed} / ${progress.total} 个文件，已复用 ${progress.reused} 个未变化文件…`);
+      const bar = el('history-operation-progress');
+      if (progress.phase === 'listing') bar.removeAttribute('value');
+      else { bar.max = Math.max(1, progress.total); bar.value = progress.completed; }
+      bar.hidden = operationView !== el('history-panel').dataset.historyView;
+    }
   });
   el('history-backup-folder').addEventListener('click', () => work(async () => { await call('openBackups'); message('已打开备份目录。'); }, '正在打开备份目录…'));
   el('history-watch').addEventListener('change', () => work(async () => {

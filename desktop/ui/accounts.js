@@ -71,10 +71,11 @@
     return root;
   }
 
-  function cardView(cards) {
+  function cardView(cards, availableCount = cards?.length) {
     const root = node('div', undefined, 'account-cards');
     if (cards === null) { root.append(node('p', '尚无成功的卡片记录', 'hint')); return root; }
-    root.append(node('strong', '采集时可用 ' + cards.length + ' 张'));
+    root.append(node('strong', '采集时可用 ' + availableCount + ' 张'));
+    if (availableCount > cards.length) root.append(node('p', '接口只提供 ' + cards.length + ' 张明细。', 'hint'));
     for (const card of cards) {
       const item = node('div', undefined, 'account-card');
       item.append(node('p', card.title), deadline(card.expiresAt, true));
@@ -96,7 +97,7 @@
     }
     section.append(windows);
     if (sample.cardsState === ERROR_STATE) section.append(node('p', '本次重置卡查询失败，未确认数量和到期时间。', 'account-warning'));
-    else section.append(cardView(sample.cards));
+    else section.append(cardView(sample.cards, sample.cardsAvailableCount));
     return section;
   }
 
@@ -107,7 +108,7 @@
     const list = node('div');
     const status = node('p', '', 'hint'); status.setAttribute('role', 'status');
     const more = node('button', '加载更多记录', 'small'); more.hidden = true;
-    const heading = node('h3', '查询历史 · ' + (account.label || account.key.slice(0, 12)));
+    const heading = node('h3', '查询历史 · ' + (account.alias || account.label || account.key.slice(0, 12)));
     cell.append(heading, status, list, more);
     async function load() {
       if (busy) return;
@@ -143,7 +144,7 @@
   function render() {
     rows.replaceChildren();
     const query = search.value.trim().toLowerCase();
-    const visible = accounts.filter((account) => [account.label, account.plan, PLAN_NAMES[account.plan], account.key].filter(Boolean).join(' ').toLowerCase().includes(query));
+    const visible = accounts.filter((account) => [account.alias, account.label, account.plan, PLAN_NAMES[account.plan], account.key].filter(Boolean).join(' ').toLowerCase().includes(query));
     visible.sort((a, b) => sort.value === 'recent' ? b.lastAttemptAt - a.lastAttemptAt :
       (sortTime(a) - sortTime(b) || b.lastAttemptAt - a.lastAttemptAt));
     document.getElementById('accounts-count').textContent = '共 ' + accounts.length + ' 个账号，当前显示 ' + visible.length + ' 个。';
@@ -153,7 +154,24 @@
     visible.forEach((account) => {
       const row = node('tr');
       const identity = node('td');
-      identity.append(node('strong', account.label || '邮箱未提供'), node('p', (PLAN_NAMES[account.plan] || account.plan || '套餐未提供') + ' · 标识 ' + account.key.slice(0, 12), 'hint'));
+      identity.append(node('strong', account.alias || account.label || '邮箱未提供'));
+      if (account.alias) identity.append(node('p', account.label || '邮箱未提供', 'hint'));
+      identity.append(node('p', (PLAN_NAMES[account.plan] || account.plan || '套餐未提供') + ' · 标识 ' + account.key.slice(0, 12), 'hint'));
+      const edit = node('details'); edit.append(node('summary', '编辑别名'));
+      const label = node('label', '账号别名（留空清除）');
+      const input = node('input'); input.type = 'text'; input.maxLength = 160; input.value = account.alias || '';
+      input.setAttribute('aria-label', '账号别名：' + (account.alias || account.label || account.key.slice(0, 12)));
+      const save = node('button', '保存别名', 'small');
+      label.append(input); edit.append(label, save); identity.append(edit);
+      save.addEventListener('click', async () => {
+        save.disabled = true; save.textContent = '保存中…';
+        try {
+          const response = await window.quotaApp.renameAccount(account.key, input.value);
+          if (!response.ok) throw new Error(response.error);
+          await loadAccounts(); message.textContent = '账号别名已保存，只影响本机展示。'; message.hidden = false;
+        } catch (error) { message.textContent = error.message; message.hidden = false; message.classList.add('error'); }
+        finally { save.disabled = false; save.textContent = '保存别名'; }
+      });
       const windows = (account.usage?.windows || []).filter((win) => !win.model);
       const primary = node('td'); const secondary = node('td');
       for (const [cell, name] of [[primary, '短期窗口'], [secondary, '长期窗口']]) {
@@ -162,7 +180,8 @@
         if (account.usageState === ERROR_STATE) cell.append(node('p', '最近额度获取失败或数据异常 · 保留上次成功快照', 'account-warning'));
       }
       const cards = node('td');
-      cards.append(node('strong', account.cards === null ? '数量未知' : '采集时可用 ' + account.cards.length + ' 张'));
+      cards.append(node('strong', account.cards === null ? '数量未知' : '采集时可用 ' + account.cardsAvailableCount + ' 张'));
+      if (account.cardsAvailableCount > account.cards?.length) cards.append(node('p', '接口只提供部分明细', 'hint'));
       if (account.cards?.length) cards.append(deadline(account.cards[0].expiresAt, true));
       cards.append(fetched(account.cardsFetchedAt));
       if (account.cardsState === ERROR_STATE) cards.append(node('p', '最近卡片查询失败 · 保留上次成功快照', 'account-warning'));

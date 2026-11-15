@@ -17,6 +17,7 @@
   <script defer src="storage.js"></script>
   <script defer src="service-status.js"></script>
   <script defer src="accounts.js"></script>
+  <script defer src="upstream.js"></script>
 </head>
 <body>
   <main>
@@ -53,6 +54,9 @@
         <label><input id="monitor-lowAlerts" type="checkbox"> 低额度提醒</label>
         <label>低额度阈值<select id="monitor-lowThreshold"><option value="10">10%</option><option value="20">20%</option><option value="30">30%</option></select></label>
         <label><input id="monitor-resetAlerts" type="checkbox"> 查询确认额度恢复时提醒</label>
+        <label><input id="monitor-resetRecheck" type="checkbox"> 周额度重置一分钟后复查一次</label>
+        <label><input id="monitor-weeklyAlerts" type="checkbox"> 周额度未用完即将重置时提醒</label>
+        <label>周重置提醒提前量<select id="monitor-weeklyHours"><option value="1">1 小时</option><option value="24">24 小时</option></select></label>
         <label><input id="monitor-cardAlerts" type="checkbox"> 重置卡临期提醒</label>
         <label>临期提前量<select id="monitor-cardHours"><option value="6">6 小时</option><option value="12">12 小时</option><option value="24">24 小时</option><option value="48">48 小时</option></select></label>
         <label><input id="monitor-backupReminder" type="checkbox"> 完整备份过期提醒</label>
@@ -65,6 +69,7 @@
       <article class="quota-card" id="secondary"><h2>长期窗口</h2><div class="numbers"><div><strong class="percent">—</strong><span class="remaining">剩余</span></div><span class="used">等待查询</span></div><div class="bar" role="progressbar" aria-label="长期窗口剩余额度" aria-valuemin="0" aria-valuemax="100"><div class="fill"></div></div><div class="reset-row"><span class="reset">重置时间待查询</span><span class="countdown">—</span></div></article>
     </section>
     <section id="feature-quota" class="credits" aria-labelledby="feature-quota-title"><div class="section-title"><h2 id="feature-quota-title">ChatGPT 功能额度</h2></div><p id="feature-quota-status" class="hint" role="status">等待查询</p><div id="feature-quota-rows" class="windows"></div></section>
+    <section class="credits" aria-labelledby="official-activity-title"><div class="section-title"><h2 id="official-activity-title">官方用量统计</h2></div><p id="official-activity-status" class="hint" role="status">随额度查询更新</p><div id="official-activity-summary" class="speed-metrics"></div><details id="official-activity-days" hidden><summary>官方每日 token 统计</summary><div class="speed-table"><table><thead><tr><th scope="col">官方统计日期</th><th scope="col">Token</th></tr></thead><tbody id="official-activity-rows"></tbody></table></div><p id="official-activity-count" class="hint"></p></details><p class="hint">官方统计与本地日志的覆盖范围不同；未提供的字段显示“未提供”，不换算订阅剩余额度。</p></section>
     <section id="extra-quota" class="credits" hidden aria-labelledby="extra-quota-title"><div class="section-title"><h2 id="extra-quota-title">模型专属额度</h2></div><p class="hint">独立于通用额度，仅显示接口实际提供的窗口</p><div id="extra-quota-windows" class="windows"></div><p id="extra-quota-warning" class="hint" role="status" hidden></p></section>
     <section class="credits" aria-labelledby="credits-title"><div class="section-title"><h2 id="credits-title">重置卡</h2><span class="badge" id="card-count">等待查询</span><p class="hint section-note">按到期时间排序</p></div><div id="cards"><div class="empty">正在获取可用重置卡…</div></div></section>
     <footer><span class="usage-note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H5v20h14V7l-5-5Zm0 0v5h5M8 12h8m-8 4h5"/></svg>重置卡使用请前往官方用量页</span><button class="small" id="open-usage"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7-11 11M10 3H3v18h18v-7"/></svg>打开官方用量页</button></footer>
@@ -98,16 +103,23 @@
           <button id="history-tab-repair" role="tab" aria-selected="false" aria-controls="history-view-repair" tabindex="-1" data-history-target="repair">会话修复</button>
           <button id="history-tab-backups" role="tab" aria-selected="false" aria-controls="history-view-backups" tabindex="-1" data-history-target="backups">备份还原</button>
         </nav>
-        <div class="history-shared-notice"><div id="history-message" class="message" role="status" hidden></div></div>
+        <div class="history-shared-notice"><div id="history-message" class="message" role="status" hidden></div><progress id="history-operation-progress" max="1" value="0" aria-label="聊天记录处理进度" hidden></progress></div>
         <section id="history-view-browse" class="history-subpanel" role="tabpanel" aria-labelledby="history-tab-browse" tabindex="0">
           <div class="history-pane-heading"><div><h3>浏览与搜索</h3><p>选择左侧聊天，在右侧查看正文。</p></div><button id="history-scan"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>扫描记录</button></div>
+          <div class="history-filter-card history-date-controls">
+            <label>聊天日期范围<select id="history-range"><option value="7">最近 7 天</option><option value="30" selected>最近 30 天</option><option value="90">最近 90 天</option><option value="all">全部日期</option><option value="custom">自定义日期</option></select></label>
+            <label>开始日期<input id="history-from" type="date"></label><label>结束日期<input id="history-to" type="date"></label>
+            <label>日志范围<select id="history-scope"><option value="all">全部聊天</option><option value="active">未归档</option><option value="archived">已归档</option></select></label>
+            <label>扫描方式<select id="history-scan-mode"><option value="quick">快速扫描</option><option value="diagnostic">详细诊断（前 300 行）</option></select></label>
+            <p class="hint">按聊天最后更新时间筛选，无状态索引时使用日志修改时间。快速扫描优先读取首行和索引，正文按需加载；日期包含首尾两天。</p>
+          </div>
           <div class="history-search-card">
             <div class="history-toolbar"><input id="history-search" type="search" placeholder="搜索标题、项目路径、供应商或会话 ID" aria-label="搜索聊天记录"><select id="history-filter" aria-label="筛选会话"><option value="all">全部记录</option><option value="issues">有诊断提示</option><option value="archived">已归档</option></select></div>
             <div class="history-search-options"><label><input type="checkbox" id="history-body-mode"> 搜索聊天正文</label><button id="history-body-search" class="small">执行正文搜索</button><span class="hint">输入关键词后点击搜索，只读取用户与助手文字。</span></div>
           </div>
           <div class="selection-row"><label><input type="checkbox" id="history-select-all"> 选中当前结果（最多 200 条）</label><span id="history-count">尚未扫描</span></div>
       <div class="history-layout"><div id="history-list" class="history-list"><div class="empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H5v20h14V7l-5-5Zm0 0v5h5M8 12h8m-8 4h5"/></svg><span>点击“扫描记录”载入聊天。首次打开不自动读取。</span></div></div><article id="history-view" class="history-view"><h3>记录预览</h3><p class="hint preview-empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H5v20h14V7l-5-5Zm0 0v5h5M8 12h8m-8 4h5"/></svg><span>点击记录查看用户与助手文字。</span></p></article></div>
-          <div class="history-browser-footer"><p class="hint">导出仅包含可见文字，不是完整备份。</p><div><button id="history-export" class="small" disabled>导出所选 Markdown</button><button id="history-go-repair" class="small" data-history-target="repair" disabled>修复所选会话 →</button></div></div>
+          <div class="history-browser-footer"><p class="hint">日志备份保留原始文件；Markdown 只保留可见文字。</p><div><button id="history-clear-selection" class="small" disabled>清空选择</button><button id="history-go-backup" class="small" data-history-target="backups" disabled>备份所选聊天 →</button><button id="history-export" class="small" disabled>导出所选 Markdown</button><button id="history-go-repair" class="small" data-history-target="repair" disabled>修复所选会话 →</button></div></div>
         </section>
         <section id="history-view-projects" class="history-subpanel" role="tabpanel" aria-labelledby="history-tab-projects" tabindex="0" hidden>
           <div class="history-pane-heading"><div><h3>项目归属修复</h3><p>“最近”能找到聊天，项目中却不全时，在这里检查。</p></div><span class="history-mode-label">先检查 · 再预览</span></div>
@@ -138,8 +150,28 @@
         </section>
         <section id="history-view-backups" class="history-subpanel" role="tabpanel" aria-labelledby="history-tab-backups" tabindex="0" hidden>
           <div class="history-pane-heading"><div><h3>备份与还原</h3><p>完整备份保护全部本地聊天；修复备份可撤销对应操作。</p></div><button id="history-backup-all"><svg viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg>备份全部聊天</button></div>
-          <div class="history-backup-summary"><div><strong>完整备份</strong><p>不必先扫描或勾选，包含会话、归档、聊天索引和相关数据库。</p></div><div><strong>按备份类型恢复</strong><p>全量备份可预览恢复，修复备份仅撤销对应修复。</p></div></div>
+          <div class="history-backup-summary"><div><strong>完整恢复点</strong><p>右上角“备份全部聊天”包含全部日志、聊天索引和数据库，可恢复到该时间点。</p></div><div><strong>按范围保存原始日志</strong><p>下方可按日期或已选聊天备份原始日志，支持单独校验；不包含索引和数据库，不用于整库恢复。</p></div></div>
+          <section class="history-backup-create" aria-labelledby="history-log-heading">
+            <div class="history-backup-list-heading"><h4 id="history-log-heading">新建聊天日志备份</h4><span id="history-backup-selection" class="hint">聊天浏览中尚未选择记录</span></div>
+            <div class="history-date-controls">
+              <label>备份范围<select id="history-backup-mode"><option value="range">按聊天日期</option><option value="selected">聊天浏览中已选记录</option></select></label>
+              <label>开始日期<input id="history-backup-from" type="date" required></label><label>结束日期<input id="history-backup-to" type="date" required></label>
+              <label>备份名称（可选）<input id="history-backup-name" type="text" maxlength="80" placeholder="例如：本周项目聊天"></label>
+            </div>
+            <p class="hint">日期按聊天最后更新时间，无状态索引时使用日志修改时间。按日期备份包含普通及压缩副本；已选记录最多 200 条，并保留同路径的两种副本。全程不修改源日志。</p>
+            <div class="backup-toolbar"><button id="history-log-preview" class="small">预览备份范围</button><button class="small" data-history-target="browse">去选择聊天</button></div>
+            <div id="history-log-plan" class="history-plan" hidden><h4>确认本次日志备份</h4><p id="history-log-summary"></p><ul id="history-log-files"></ul><button id="history-log-create" disabled>创建日志备份</button></div>
+          </section>
           <div class="history-backup-list-heading"><h4>本机备份记录</h4><div><button id="history-backups" class="small">读取备份列表</button><button id="history-backup-folder" class="small">打开备份目录</button></div></div>
+          <div class="history-filter-card history-date-controls history-backup-filters">
+            <label>备份时间<select id="history-backup-range"><option value="all">全部时间</option><option value="7">最近 7 天</option><option value="30">最近 30 天</option><option value="custom">自定义日期</option></select></label>
+            <label>开始日期<input id="history-backup-filter-from" type="date"></label><label>结束日期<input id="history-backup-filter-to" type="date"></label>
+            <label>备份类型<select id="history-backup-kind"><option value="all">全部类型</option><option value="full">全量备份</option><option value="logs">聊天日志备份</option><option value="repair">会话修复备份</option><option value="project-membership">项目归属备份</option><option value="restore">恢复安全记录</option></select></label>
+            <label>备份状态<select id="history-backup-status"><option value="all">全部状态</option><option value="completed">备份完成</option><option value="applied">已修复，可撤销</option><option value="restored">已撤销修复</option><option value="attention">失败或需处理</option></select></label>
+            <label>名称或备份 ID<input id="history-backup-query" type="search" placeholder="查找本机备份"></label>
+            <div class="backup-toolbar"><button id="history-backup-filter" class="small">筛选备份</button><button id="history-backup-reset" class="small">重置筛选</button></div>
+          </div>
+          <p id="history-backup-count" class="hint"></p>
           <div id="history-backup-list" class="backup-list"><p class="hint">点击读取备份列表。备份保存在工具的应用数据目录，不会上传。</p></div>
       <section id="full-restore-plan" class="history-plan" hidden><h3>全量恢复预览</h3><p id="full-restore-summary"></p><ul id="full-restore-entries"></ul><button id="full-restore-apply">保存当前资料并恢复</button></section>
           <details class="history-help"><summary>备份范围与恢复注意事项</summary><p>不包含登录凭据、项目文件及外部附件。执行备份与恢复前，请先退出使用该数据目录的 Codex 桌面、CLI 和 IDE。全量恢复会先保存当前资料，再恢复到备份时间点；源数据变化时停止。备份含私人聊天内容，仅保存在本机，请妥善保管。</p></details>
@@ -191,6 +223,7 @@
         <article class="quota-card"><h3>输出 token</h3><strong id="usage-output">—</strong></article>
       </div><p id="usage-count" class="hint"></p><div class="speed-table"><table><thead><tr><th>维度</th><th>响应数</th><th>输入 token</th><th>缓存输入</th><th>输出 token</th><th>输入＋输出</th></tr></thead><tbody id="usage-groups"></tbody></table></div></div>
       <details id="usage-diagnostics" hidden><summary>未统计内容与扫描限制</summary><ul id="usage-warnings"></ul></details>
+      <section class="credits" aria-labelledby="ccusage-heading"><div class="history-heading"><div><h3 id="ccusage-heading">ccusage 独立核对</h3><p>使用内置 v20.0.50，只读分析当前数据目录。离线运行，不查询模型，不估算费用。</p></div><button id="ccusage-run" class="small">运行 ccusage 核对</button></div><label>统计范围<select id="ccusage-days"><option value="7">最近 7 个自然日</option><option value="30">最近 30 个自然日</option><option value="0">全部时间</option></select></label><p id="ccusage-status" class="hint" role="status">点击后读取；独立于上方筛选，日期按本机时区。</p><p class="hint">输入列不含缓存，缓存输入单独列出。两种分析的继承历史、压缩和异常日志处理可能不同，差值不代表订阅额度变化。</p><div id="ccusage-results" class="speed-table" hidden><table><thead><tr><th scope="col">日期</th><th scope="col">输入（不含缓存）</th><th scope="col">缓存输入</th><th scope="col">输出</th><th scope="col">合计 token</th></tr></thead><tbody id="ccusage-rows"></tbody></table></div></section>
     </section>
     <section id="storage-panel" hidden aria-labelledby="storage-heading">
       <div class="history-heading"><div><h2 id="storage-heading">聊天存储体检</h2><p>检查容量、异常增长和磁盘空间，保留所有原始文件。</p></div><button id="storage-scan">只读体检</button></div>

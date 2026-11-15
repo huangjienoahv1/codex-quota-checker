@@ -6,7 +6,7 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { promisify } = require('node:util');
 const execFile = promisify(require('node:child_process').execFile);
-const { openDatabase, regularFile, safeDestination, fileHash } = require('./history-service');
+const { dateRange, openDatabase, regularFile, safeDestination, fileHash } = require('./history-service');
 const STATE_NAME = '.codex-global-state.json';
 const KIND = 'project-membership';
 const MAX_SELECTION = 200;
@@ -26,21 +26,6 @@ function normalized(value) {
   const cleaned = value.replace(/^\\\\\?\\UNC\\/i, '\\\\').replace(/^\\\\\?\\/, '');
   return windows ? path.win32.normalize(cleaned).replace(/[\\/]+$/, '').toLowerCase()
     : path.resolve(cleaned).replace(/\/+$/, '');
-}
-
-/** 日历日期使用本机时区，结束日取下一天零点，兼容夏令时和月底。 */
-function dateRange(options) {
-  const parse = (value) => {
-    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('请选择有效的开始和结束日期。');
-    const [year, month, day] = value.split('-').map(Number);
-    const date = new Date(year, month - 1, day);
-    if (year < 2000 || date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) throw new Error('日期不存在。');
-    return date;
-  };
-  const from = parse(options?.from), end = parse(options?.to);
-  if (from > end) throw new Error('开始日期不能晚于结束日期。');
-  const until = new Date(end); until.setDate(until.getDate() + 1);
-  return { from: options.from, to: options.to, start: from.getTime(), until: until.getTime() };
 }
 
 /** 写入前检查客户端进程；无法检查时拒绝写入，不把检查失败视为已退出。 */

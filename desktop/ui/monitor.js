@@ -1,8 +1,8 @@
 'use strict';
 
 (() => {
-  const BOOLEAN_KEYS = ['autoRefresh', 'tray', 'lowAlerts', 'resetAlerts', 'cardAlerts', 'backupReminder'];
-  const NUMBER_KEYS = ['intervalMinutes', 'lowThreshold', 'cardHours', 'backupDays'];
+  const BOOLEAN_KEYS = ['autoRefresh', 'tray', 'lowAlerts', 'resetAlerts', 'cardAlerts', 'backupReminder', 'weeklyAlerts', 'resetRecheck'];
+  const NUMBER_KEYS = ['intervalMinutes', 'lowThreshold', 'cardHours', 'backupDays', 'weeklyHours'];
   const status = document.getElementById('monitor-status');
   const save = document.getElementById('monitor-save');
   const field = (key) => document.getElementById('monitor-' + key);

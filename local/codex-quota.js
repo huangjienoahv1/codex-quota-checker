@@ -344,7 +344,7 @@ async function pauseIfInteractiveSeaLaunch() {
  * includeIdentity 仅供桌面记录使用，返回用户与账户组合的哈希，不返回 JWT 内容。
  * 凭据缺失直接抛错，各接口独立校验；CLI 默认不查询 ChatGPT 功能额度。
  */
-async function queryQuota({ includeFeatures = false, includeIdentity = false } = {}) {
+async function queryQuota({ includeFeatures = false, includeIdentity = false, includeQuota = true } = {}) {
   const auth = readCodexAuth();
   if (!auth || !auth.tokens || !auth.tokens.access_token) {
     throw new Error(MSG_NO_OAUTH);
@@ -352,18 +352,17 @@ async function queryQuota({ includeFeatures = false, includeIdentity = false } =
   if (auth.auth_mode && auth.auth_mode !== 'chatgpt') {
     throw new Error(`当前 auth_mode=${auth.auth_mode}，不是 ChatGPT 登录模式，无法查询订阅额度。`);
   }
-  const results = await Promise.allSettled([
-    fetchJson(auth.tokens, USAGE_URL),
-    fetchJson(auth.tokens, CREDITS_URL),
-    ...(includeFeatures ? [fetchJson(auth.tokens, FEATURES_URL, {
+  const jobs = [
+    ...(includeQuota ? [['usage', () => fetchJson(auth.tokens, USAGE_URL), validateUsage],
+      ['credits', () => fetchJson(auth.tokens, CREDITS_URL), validateCredits]] : []),
+    ...(includeFeatures ? [['features', () => fetchJson(auth.tokens, FEATURES_URL, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ conversation_id: null, gizmo_id: null, requested_default_model: null, timezone_offset_min: new Date().getTimezoneOffset() }),
-    })] : []),
-  ]);
+    }), normalizeFeatureLimits]] : []),
+  ];
+  const results = await Promise.allSettled(jobs.map(([, request]) => request()));
   const output = { accountId: auth.tokens.account_id || null };
-  const keys = ['usage', 'credits', 'features'];
-  const validators = [validateUsage, validateCredits, normalizeFeatureLimits];
   results.forEach((result, index) => {
-    const key = keys[index];
+    const [key, , validator] = jobs[index];
     if (result.status === 'rejected') {
       output[key + '_error'] = result.reason.message;
       return;
@@ -374,7 +373,7 @@ async function queryQuota({ includeFeatures = false, includeIdentity = false } =
       if (result.value?.account_id && result.value.account_id !== auth.tokens.account_id) {
         throw new Error('接口返回的账户与当前登录账户不一致。');
       }
-      const normalized = validators[index](result.value);
+      const normalized = validator(result.value);
       if (key === 'features') {
         output.features = normalized;
       }
@@ -383,22 +382,32 @@ async function queryQuota({ includeFeatures = false, includeIdentity = false } =
       if (key === 'features') delete output.features;
     }
   });
-  // 桌面记录按用户和工作空间隔离；JWT 仅用于本机分组，不代替服务端认证。
   if (includeIdentity) {
-    let subject = null;
-    for (const token of [auth.tokens.id_token, auth.tokens.access_token]) {
-      if (typeof token !== 'string') continue;
-      try {
-        const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
-        if (typeof claims.sub === 'string' && claims.sub) { subject = claims.sub; break; }
-      } catch { /* 不可解析的凭据不提供分组依据，查询认证仍由官方接口处理。 */ }
-    }
-    const email = !output.usage_error && typeof output.usage?.email === 'string' ? output.usage.email.trim().toLowerCase() : null;
-    const user = subject ? ['subject', subject] : email ? ['email', email] : null;
-    output.identityKey = user && auth.tokens.account_id
-      ? require('node:crypto').createHash('sha256').update(JSON.stringify([auth.tokens.account_id, user])).digest('hex') : null;
+    Object.assign(output, identityFromAuth(auth, !output.usage_error ? output.usage?.email : null));
   }
   return output;
+}
+
+/** 只导出身份哈希供桌面校验账号切换，凭据和 JWT 内容始终留在本模块。 */
+function identityFromAuth(auth, email, accountId = auth?.tokens?.account_id) {
+  let subject = null;
+  for (const token of [auth?.tokens?.id_token, auth?.tokens?.access_token]) {
+    if (typeof token !== 'string') continue;
+    try {
+      const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+      if (typeof claims.sub === 'string' && claims.sub) { subject = claims.sub; break; }
+    } catch { /* 不可解析的凭据不提供分组依据，查询认证仍由官方接口处理。 */ }
+  }
+  const label = typeof email === 'string' ? email.trim().toLowerCase() : null;
+  const user = subject ? ['subject', subject] : label ? ['email', label] : null;
+  return { accountId: accountId || null, identityKey: user && accountId
+    ? require('node:crypto').createHash('sha256').update(JSON.stringify([accountId, user])).digest('hex') : null };
+}
+
+function readQuotaIdentity(email = null, accountId = undefined) {
+  const auth = readCodexAuth();
+  if (accountId && auth?.tokens?.account_id && accountId !== auth.tokens.account_id) throw new Error('查询期间登录账户发生变化，请重新刷新。');
+  return identityFromAuth(auth, email, accountId ?? auth?.tokens?.account_id);
 }
 
 /** 执行命令行查询：保持 JSON 输出、失败退出码与重置卡部分失败的原有约定。 */
@@ -431,5 +440,5 @@ async function main() {
 }
 
 // 作为桌面主进程模块加载时不触发命令行查询。SEA 入口没有父模块。
-module.exports = { queryQuota, quotaWindowLabel, validateUsage };
+module.exports = { queryQuota, quotaWindowLabel, validateUsage, readQuotaIdentity };
 if (!module.parent) main();

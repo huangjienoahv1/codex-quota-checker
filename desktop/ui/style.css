@@ -405,6 +405,15 @@ mark { background: #fff0b3; color: #3d3015; border-radius: 2px; }
 .history-browser-footer { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; margin-top: 14px; }
 .history-browser-footer > .hint { margin: 0; }
 .history-browser-footer > div { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.history-date-controls { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); align-items: end; gap: 12px; margin-bottom: 16px; }
+.history-date-controls label { display: flex; flex-direction: column; gap: 6px; color: var(--muted); font-size: 12px; }
+.history-date-controls input, .history-date-controls select { width: 100%; min-width: 0; min-height: 40px; background: var(--surface); }
+.history-date-controls > .hint { grid-column: 1 / -1; margin: 0; }
+.history-backup-create { padding: 16px; margin-bottom: 24px; border: 1px solid var(--border); border-radius: 8px; }
+.history-backup-create .history-plan { margin-top: 16px; }
+.history-backup-create .history-plan p, .history-backup-create .history-plan li { overflow-wrap: anywhere; }
+.history-backup-filters > .backup-toolbar { grid-column: 1 / -1; }
+#history-operation-progress { width: 100%; height: 6px; margin-top: 10px; accent-color: var(--accent); }
 #history-panel .project-date-range { display: grid; grid-template-columns: minmax(130px, .8fr) minmax(145px, 1fr) minmax(145px, 1fr) auto; align-items: end; gap: 12px; margin: 0 0 16px; }
 #history-panel .project-date-range label { display: flex; flex-direction: column; align-items: stretch; gap: 6px; color: var(--muted); font-size: 12px; }
 #history-panel .project-date-range input, #history-panel .project-date-range select { width: 100%; min-width: 0; background: var(--surface); }

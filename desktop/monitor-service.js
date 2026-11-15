@@ -8,15 +8,17 @@ const HOUR_MS = 60 * MINUTE_MS;
 const MAX_ACCOUNTS = 8;
 const MAX_NOTICES = 256;
 const INTERVALS = [5, 15, 30, 60];
+const WEEK_SECONDS = 7 * 24 * 60 * 60;
+const RESET_SAFETY_MS = MINUTE_MS;
 const DEFAULT_SETTINGS = Object.freeze({ autoRefresh: false, intervalMinutes: 15, tray: false,
   lowAlerts: true, resetAlerts: true, cardAlerts: true, lowThreshold: 20, cardHours: 24,
-  backupReminder: false, backupDays: 7 });
+  backupReminder: false, backupDays: 7, weeklyAlerts: false, weeklyHours: 24, resetRecheck: false });
 const hash = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 function validateSettings(value) {
   if (!value || Object.keys(DEFAULT_SETTINGS).some((key) => typeof value[key] !== typeof DEFAULT_SETTINGS[key]) ||
       !INTERVALS.includes(value.intervalMinutes) || ![10, 20, 30].includes(value.lowThreshold) ||
-      ![6, 12, 24, 48].includes(value.cardHours) || ![1, 3, 7, 14].includes(value.backupDays)) {
+      ![6, 12, 24, 48].includes(value.cardHours) || ![1, 3, 7, 14].includes(value.backupDays) || ![1, 24].includes(value.weeklyHours)) {
     throw new Error('监控设置无效，请使用页面提供的选项。');
   }
   return Object.fromEntries(Object.keys(DEFAULT_SETTINGS).map((key) => [key, value[key]]));
@@ -35,7 +37,10 @@ class MonitorService {
   async load() {
     try {
       const data = JSON.parse(await fs.readFile(this.file, 'utf8'));
-      this.settings = validateSettings(data.settings);
+      if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) throw new Error('监控设置结构无效。');
+      const settings = { ...data.settings };
+      for (const key of ['weeklyAlerts', 'weeklyHours', 'resetRecheck']) if (!Object.hasOwn(settings, key)) settings[key] = DEFAULT_SETTINGS[key];
+      this.settings = validateSettings(settings);
       const validHash = (key) => /^[a-f0-9]{64}$/.test(key);
       this.accounts = Object.fromEntries(Object.entries(data.accounts || {}).filter(([key]) => validHash(key)).slice(-MAX_ACCOUNTS));
       this.notices = Object.fromEntries(Object.entries(data.notices || {}).filter(([key, value]) => validHash(key) && Number.isFinite(value)).slice(-MAX_NOTICES));
@@ -82,8 +87,8 @@ class MonitorService {
 
   observe(result) {
     return this.serial(async () => {
-      if (!this.settings.autoRefresh || result.usage_error || !result.usage || !result.accountId) return;
-      const key = hash(result.accountId);
+      if (!this.settings.autoRefresh || result.usage_error || !result.usage || !result.identityKey) return;
+      const key = result.identityKey;
       const previous = this.accounts[key] || {};
       const current = {};
       const windows = result.usage.rate_limit || {};
@@ -102,6 +107,11 @@ class MonitorService {
         if (this.settings.lowAlerts && remaining <= this.settings.lowThreshold &&
             (!old || old.remaining > this.settings.lowThreshold || reset)) {
           await this.announce(`${key}:${name}:low:${resetAt}`, 'Codex 额度不足', `${label}剩余 ${remaining.toFixed(0)}%，阈值 ${this.settings.lowThreshold}%。`);
+        }
+        if (this.settings.weeklyAlerts && win.limit_window_seconds === WEEK_SECONDS && remaining > 0 &&
+            resetAt > Date.now() && resetAt - Date.now() <= this.settings.weeklyHours * HOUR_MS) {
+          await this.announce(`${key}:${name}:unused-weekly:${resetAt}`, 'Codex 周额度即将重置',
+            `本次采集仍剩 ${remaining.toFixed(0)}%，将于 ${new Date(resetAt).toLocaleString('zh-CN')} 重置。其他设备的后续消耗尚未计入。`);
         }
         current[name] = { remaining, resetAt };
       }
@@ -132,4 +142,37 @@ class MonitorService {
   }
 }
 
-module.exports = { MonitorService, DEFAULT_SETTINGS };
+/** 每个账号的周重置点只延迟复查一次；不在账号切换后发布其他账号的数据。 */
+class ResetRecheck {
+  constructor(identity, refresh, notice, timers = { setTimeout, clearTimeout }) {
+    this.identity = identity; this.refresh = refresh; this.notice = notice; this.timers = timers;
+    this.timer = null; this.key = null; this.done = new Set(); this.revision = 0;
+  }
+
+  cancel() { this.revision++; this.timers.clearTimeout(this.timer); this.timer = null; this.key = null; }
+
+  schedule(result, settings) {
+    if (!settings.autoRefresh || !settings.resetRecheck || result.usage_error || !result.identityKey) { this.cancel(); return; }
+    const win = [result.usage?.rate_limit?.primary_window, result.usage?.rate_limit?.secondary_window]
+      .find((item) => item?.limit_window_seconds === WEEK_SECONDS && Number.isFinite(item.reset_at));
+    const resetAt = win?.reset_at * 1000;
+    const due = resetAt + RESET_SAFETY_MS;
+    if (!Number.isFinite(due) || due < Date.now() - RESET_SAFETY_MS || due - Date.now() > WEEK_SECONDS * 1000 + RESET_SAFETY_MS) { this.cancel(); return; }
+    const key = result.identityKey + ':' + resetAt;
+    if (this.key === key && this.timer) return;
+    this.cancel();
+    if (this.done.has(key)) return;
+    this.key = key;
+    const revision = this.revision;
+    this.timer = this.timers.setTimeout(async () => {
+      this.timer = null;
+      this.done.add(key); this.done = new Set([...this.done].slice(-MAX_NOTICES));
+      try {
+        if (revision !== this.revision || this.identity().identityKey !== result.identityKey) return;
+        await this.refresh(result.identityKey);
+      } catch (error) { if (error.code !== 'ACCOUNT_CHANGED' && revision === this.revision) this.notice('重置后复查失败：' + error.message); }
+    }, Math.max(0, due - Date.now()));
+  }
+}
+
+module.exports = { MonitorService, DEFAULT_SETTINGS, ResetRecheck };

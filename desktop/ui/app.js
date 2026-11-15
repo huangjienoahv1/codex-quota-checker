@@ -164,11 +164,16 @@ function renderCredits() {
   const cards = result.credits.credits.filter((card) => card.status === CARD_AVAILABLE)
     .map((card) => ({ ...card, expiresMs: Date.parse(card.expires_at) }))
     .sort((a, b) => (Number.isFinite(a.expiresMs) ? a.expiresMs : Infinity) - (Number.isFinite(b.expiresMs) ? b.expiresMs : Infinity));
-  element('card-count').textContent = `可用 ${cards.length} 张`;
+  const knownCount = result.credits.available_count;
+  const count = Number.isSafeInteger(knownCount) && knownCount >= cards.length ? knownCount : cards.length;
+  element('card-count').textContent = `可用 ${count} 张`;
+  if (count > cards.length) {
+    const note = document.createElement('p'); note.className = 'hint'; note.textContent = `接口仅提供 ${cards.length} 张明细，总数以官方汇总为准。`; list.append(note);
+  }
   if (!cards.length) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = '当前没有可用重置卡';
+    empty.textContent = count ? '接口未提供可展示的卡片明细' : '当前没有可用重置卡';
     list.append(empty);
   }
   cards.forEach((card) => {
@@ -219,8 +224,10 @@ async function refresh(snapshot = null) {
   renderFeatureLimits(null);
   element('card-count').textContent = '等待查询';
   element('cards').replaceChildren();
+  window.dispatchEvent(new CustomEvent('quota-activity', { detail: null }));
   try {
     result = snapshot || await window.quotaApp.refresh();
+    window.dispatchEvent(new CustomEvent('quota-activity', { detail: result }));
     if (result.usage_error) throw new Error(result.usage_error);
     const data = result.usage;
     if (!data.rate_limit.primary_window && !data.rate_limit.secondary_window) {
@@ -240,14 +247,15 @@ async function refresh(snapshot = null) {
       element('notice').hidden = false;
     }
     renderCredits();
-    const notices = [!element('notice').hidden ? element('notice').textContent : '', result.monitor_error, result.account_record_error].filter(Boolean);
+    const notices = [!element('notice').hidden ? element('notice').textContent : '', result.source_notice, result.monitor_error, result.account_record_error].filter(Boolean);
     if (notices.length) { element('notice').textContent = notices.join('\n'); element('notice').hidden = false; }
     tick();
-    element('status').textContent = '查询快照仅保存在本机 · 额度以本次查询结果为准';
+    element('status').textContent = (result.source === 'app-server' ? '官方 App Server' : '原 HTTP 查询') + ' · 查询快照仅保存在本机 · 额度以本次查询结果为准';
   } catch (error) {
     element('error').textContent = error.message;
     element('error').hidden = false;
-    if (result?.account_record_error) { element('notice').textContent = result.account_record_error; element('notice').hidden = false; }
+    const notices = [result?.source_notice, result?.account_record_error].filter(Boolean);
+    if (notices.length) { element('notice').textContent = notices.join('\n'); element('notice').hidden = false; }
     element('email').textContent = '未能获取账号信息';
     element('updated').textContent = '查询失败';
     element('feature-quota-status').textContent = '未能完成查询，请刷新';

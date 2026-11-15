@@ -15,6 +15,10 @@ const DEFAULT_PROVIDER = 'openai';
 const INDEX_NAME = 'session_index.jsonl';
 const SESSION_DIRS = ['sessions', 'archived_sessions'];
 const SCAN_LINE_LIMIT = 300;
+const SCAN_CONCURRENCY = 4;
+const SCAN_CACHE_LIMIT = 2000;
+const SCAN_MODE = { QUICK: 'quick', DIAGNOSTIC: 'diagnostic' };
+const SCAN_DB_FIELDS = ['id', 'name', 'title', 'cwd', 'model_provider', 'archived', 'has_user_event', 'rollout_path', 'updated_at', 'updated_at_ms'];
 const MAX_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_DECOMPRESSED_BYTES = 128 * 1024 * 1024;
 const ZSTD_WINDOW_LOG_MAX = 27;
@@ -24,6 +28,14 @@ const PLAN_TTL_MS = 10 * 60 * 1000;
 const WATCH_INTERVAL_MS = 5000;
 const FORMAT_VERSION = 1;
 const FULL_BACKUP_KIND = 'full';
+const LOG_BACKUP_KIND = 'logs';
+const LOG_BACKUP_MODE = { RANGE: 'range', SELECTED: 'selected' };
+const MAX_BACKUP_NAME = 80;
+const BACKUP_PREVIEW_LIMIT = 20;
+const BACKUP_KINDS = new Set(['all', FULL_BACKUP_KIND, LOG_BACKUP_KIND, 'repair', 'project-membership', 'restore']);
+const BACKUP_ATTENTION_STATUSES = new Set(['failed', 'copying', 'prepared', 'needs-attention', 'undo-prepared', 'invalid']);
+const BACKUP_FILTER_STATUSES = new Set(['all', 'completed', 'applied', 'restored', 'attention']);
+const SESSION_SCOPE = { ALL: 'all', ACTIVE: 'active', ARCHIVED: 'archived' };
 const FULL_BACKUP_STATUS = { COPYING: 'copying', COMPLETED: 'completed', FAILED: 'failed' };
 const BACKUP_FILE_KIND = { SESSION: 'session', INDEX: 'index', DATABASE: 'database' };
 const FULL_BACKUP_INDEXES = [INDEX_NAME, 'history.jsonl'];
@@ -36,7 +48,28 @@ const defaultHome = () => path.resolve(process.env.CODEX_HOME || path.join(os.ho
 const isCompressedSession = (file) => file.endsWith('.jsonl.zst');
 const isSessionFile = (file) => file.endsWith('.jsonl') || isCompressedSession(file);
 const logicalSessionPath = (file) => isCompressedSession(file) ? file.slice(0, -4) : file;
+const statSignature = (stat) => json([stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino]);
 let zstdIntegrityError;
+
+/** 日历日期使用本机时区，结束日取下一天零点，兼容夏令时和月底。 */
+function dateRange(options) {
+  const parse = (value) => {
+    if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) throw new Error('请选择有效的开始和结束日期。');
+    const [year, month, day] = value.split('-').map(Number);
+    const date = new Date(year, month - 1, day);
+    if (year < 2000 || date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) throw new Error('日期不存在。');
+    return date;
+  };
+  const from = parse(options?.from), end = parse(options?.to);
+  if (from > end) throw new Error('开始日期不能晚于结束日期。');
+  const until = new Date(end); until.setDate(until.getDate() + 1);
+  return { from: options.from, to: options.to, start: from.getTime(), until: until.getTime() };
+}
+
+function updatedTime(row, stat) {
+  const time = Number(row?.updated_at_ms) || Number(row?.updated_at) * 1000;
+  return Number.isFinite(time) && time > 0 ? time : stat.mtimeMs;
+}
 
 /** 旧 Node 的 Zstandard 实现会静默接受截断帧；仅在原生完整性校验可靠时开放读取。 */
 function assertZstdIntegrity() {
@@ -288,6 +321,7 @@ class HistoryService {
     this.records.clear();
     this.plan = null;
     this.scanContext = null;
+    this.scanCache = null; this.scanOptions = null; this.logBackupPlan = null;
     this.databaseChoice = null;
     return { home: this.home };
   }
@@ -328,7 +362,7 @@ class HistoryService {
       const chosen = path.resolve(file);
       if (!context.candidates.includes(chosen)) throw new Error('请选择当前数据源中检测到的 state_数字.sqlite 文件。');
       this.stopWatch(); this.databaseChoice = chosen;
-      this.records.clear(); this.plan = null; this.scanContext = null;
+      this.records.clear(); this.plan = null; this.scanContext = null; this.logBackupPlan = null;
       return { dbPath: chosen };
     });
   }
@@ -341,12 +375,18 @@ class HistoryService {
   }
 
   /** 只读扫描指定目录，综合会话首部、SQLite 和侧边栏索引给出逐条诊断。 */
-  async scan() {
+  async scan(options = {}, progress = () => {}) {
     return this.exclusive(async () => {
-      this.plan = null;
+      this.plan = null; this.logBackupPlan = null;
+      const started = Date.now();
+      const range = options.from || options.to ? dateRange(options) : null;
+      const scope = options.scope || SESSION_SCOPE.ALL;
+      const mode = options.mode || SCAN_MODE.DIAGNOSTIC;
+      if (!Object.values(SESSION_SCOPE).includes(scope)) throw new Error('聊天日志范围无效。');
+      if (!Object.values(SCAN_MODE).includes(mode)) throw new Error('扫描方式无效。');
       const context = await this.context();
       const warnings = [];
-      const rows = new Map();
+      const rows = new Map(), rowsByPath = new Map();
       if (context.candidates.length > 1 && !context.dbPath) warnings.push('发现多个状态库，已禁用修复。请点击“选择状态库”明确 Codex 当前使用的数据库。候选：' + context.candidates.join('；'));
       else if (!context.dbPath) warnings.push('没有状态数据库：可浏览和导出；完整索引恢复需先由 Codex 创建其数据库。');
       if (context.indexError) warnings.push(context.indexError);
@@ -357,25 +397,65 @@ class HistoryService {
           db = openDatabase(context.dbPath);
           columns = db.prepare('PRAGMA table_info(threads)').all();
           if (!columns.some((col) => col.name === 'id')) throw new Error('数据库没有可识别的 threads 表。');
-          for (const row of db.prepare('SELECT * FROM threads').all()) rows.set(row.id, row);
-        } catch (error) { warnings.push('SQLite 读取失败，已禁用修复：' + error.message); columns = []; }
+          const fields = SCAN_DB_FIELDS.filter((name) => columns.some((col) => col.name === name));
+          for (const row of db.prepare('SELECT ' + fields.join(', ') + ' FROM threads').all()) {
+            rows.set(row.id, row);
+            if (row.rollout_path) rowsByPath.set(logicalSessionPath(path.resolve(row.rollout_path)), row);
+          }
+        } catch (error) { warnings.push('SQLite 读取失败，已禁用修复：' + error.message); columns = []; rows.clear(); rowsByPath.clear(); }
         finally { db?.close(); }
       }
       const index = new Map(context.index.filter((line) => line.record?.id).map((line) => [line.record.id, line.record]));
-      const records = new Map();
-      const found = new Set();
-      for await (const file of logicalSessionFiles(this.home)) {
+      const records = new Map(), found = new Set(), candidates = [], cache = new Map();
+      let discovered = 0, skipped = 0, reused = 0, completed = 0, lastProgress = 0;
+      const report = (phase, force = false) => {
+        if (force || Date.now() - lastProgress >= BACKUP_PROGRESS_INTERVAL_MS) {
+          lastProgress = Date.now(); progress({ phase, discovered, skipped, completed, total: candidates.length, reused });
+        }
+      };
+      report('listing', true);
+      const inspect = async (file) => {
         try {
           const stat = await regularFile(file, this.home);
-          let meta = null;
-          let turn = null;
-          let firstUser = '';
-          const parsed = await readRecords(file, (record, line) => {
-            if (line === 1 && record.type === 'session_meta') meta = record.payload;
-            if (!turn && record.type === 'turn_context') turn = record.payload;
-            if (!firstUser) { const message = visibleMessage(record); if (message?.role === 'user') firstUser = message.text; }
-          }, SCAN_LINE_LIMIT);
+          const row = rowsByPath.get(logicalSessionPath(path.resolve(file)));
+          const archived = path.relative(this.home, file).split(path.sep)[0] === 'archived_sessions' || Boolean(row?.archived);
+          const time = updatedTime(row, stat);
+          if ((range && (time < range.start || time >= range.until)) ||
+              (scope === SESSION_SCOPE.ACTIVE && archived) || (scope === SESSION_SCOPE.ARCHIVED && !archived)) { skipped++; return; }
+          candidates.push({ file, stat });
+        } catch (error) { warnings.push(path.relative(this.home, file) + '：' + error.message); }
+        report('listing');
+      };
+      let batch = [];
+      for await (const file of logicalSessionFiles(this.home)) {
+        discovered++; batch.push(file);
+        if (batch.length >= SCAN_CONCURRENCY) { await Promise.all(batch.map(inspect)); batch = []; }
+      }
+      await Promise.all(batch.map(inspect));
+      const parse = async ({ file, stat }) => {
+        try {
+          const lineLimit = mode === SCAN_MODE.QUICK ? 1 : SCAN_LINE_LIMIT;
+          const signature = statSignature(stat) + ':' + mode;
+          let data = this.scanCache?.get(file);
+          if (data?.signature === signature) reused++;
+          else {
+            let meta = null, turn = null, firstUser = '';
+            const visit = (record, line) => {
+              if (line === 1 && record.type === 'session_meta') meta = record.payload;
+              if (!turn && record.type === 'turn_context') turn = record.payload;
+              if (!firstUser) { const message = visibleMessage(record); if (message?.role === 'user') firstUser = message.text; }
+            };
+            let parsed = await readRecords(file, visit, lineLimit);
+            const row = rows.get(meta?.id);
+            if (mode === SCAN_MODE.QUICK && meta?.id && !(row?.name || row?.title || index.get(meta.id)?.thread_name)) {
+              parsed = await readRecords(file, visit, SCAN_LINE_LIMIT);
+            }
+            if (statSignature(await regularFile(file, this.home)) !== statSignature(stat)) throw new Error('扫描期间日志发生变化，请重新扫描。');
+            data = { signature, meta, turn, firstUser, errors: parsed.errors };
+          }
+          const { meta, turn, firstUser } = data;
           if (!meta?.id || typeof meta.id !== 'string') throw new Error('没有有效的 session_meta 首行。');
+          if (cache.size < SCAN_CACHE_LIMIT) cache.set(file, data);
           const row = rows.get(meta.id) || null;
           const archived = path.relative(this.home, file).split(path.sep)[0] === 'archived_sessions' || Boolean(row?.archived);
           const title = row?.name || index.get(meta.id)?.thread_name || row?.title || firstUser.slice(0, 120) || meta.id;
@@ -386,31 +466,40 @@ class HistoryService {
           if (!index.has(meta.id)) issues.push('侧边栏索引缺失');
           if (archived) issues.push('已归档');
           if (row && logicalSessionPath(path.resolve(row.rollout_path || '')) !== logicalSessionPath(path.resolve(file))) issues.push('索引文件路径不一致');
-          if (isCompressedSession(file)) issues.push('压缩会话只读（可全量备份与恢复）');
-          if (parsed.errors) issues.push('扫描范围内存在损坏记录');
-          if (found.has(meta.id)) issues.push('会话 ID 重复，禁止修复');
+          if (isCompressedSession(file)) issues.push('压缩会话只读（可备份与恢复）');
+          if (data.errors) issues.push('扫描范围内存在损坏记录');
           found.add(meta.id);
           const key = digest(path.relative(this.home, file));
-          records.set(key, { key, id: meta.id, file, meta, turn, row, stat, firstUser, title, archived, issues, malformed: parsed.errors });
+          records.set(key, { key, id: meta.id, file, meta, turn, row, stat, firstUser, title, archived, issues, malformed: data.errors });
         } catch (error) { warnings.push(path.relative(this.home, file) + '：' + error.message); }
+        finally { completed++; report('reading'); }
+      };
+      report('reading', true);
+      for (let offset = 0; offset < candidates.length; offset += SCAN_CONCURRENCY) {
+        await Promise.all(candidates.slice(offset, offset + SCAN_CONCURRENCY).map(parse));
       }
       const counts = new Map();
       for (const item of records.values()) counts.set(item.id, (counts.get(item.id) || 0) + 1);
       for (const item of records.values()) if (counts.get(item.id) > 1) {
         item.duplicate = true;
-        if (!item.issues.includes('会话 ID 重复，禁止修复')) item.issues.push('会话 ID 重复，禁止修复');
+        item.issues.push('会话 ID 重复，禁止修复');
       }
-      for (const row of rows.values()) if (!found.has(row.id)) warnings.push('索引中的会话文件未找到：' + row.id);
-      this.records = records;
+      if (!range && scope === SESSION_SCOPE.ALL) {
+        for (const row of rows.values()) if (!found.has(row.id)) warnings.push('索引中的会话文件未找到：' + row.id);
+      } else warnings.push('本次仅扫描指定日期和归档范围，不检查范围外的缺失文件。');
+      if (mode === SCAN_MODE.QUICK) warnings.push('快速扫描优先读取首行元数据和现有索引，不检查正文损坏；缺少标题时补读前 300 行。需要进一步检查时选择“详细诊断”。');
+      this.records = records; this.scanCache = cache; this.scanOptions = { ...options };
       this.scanContext = { ...context, columns, warnings };
+      report('reading', true);
       return { home: this.home, provider: context.provider, dbPath: context.dbPath, warnings,
+        summary: { discovered, skipped, reused, elapsedMs: Date.now() - started },
         records: [...records.values()].map((item) => ({ key: item.key, id: item.id, title: item.title, cwd: item.row?.cwd || item.meta.cwd || '',
           provider: item.meta.model_provider || DEFAULT_PROVIDER, dbProvider: item.row?.model_provider || null,
-          archived: item.archived, issues: item.issues, file: item.file, size: item.stat.size, updatedAt: item.stat.mtimeMs })) };
+          archived: item.archived, issues: item.issues, file: item.file, size: item.stat.size, updatedAt: updatedTime(item.row, item.stat) }))
+          .sort((a, b) => b.updatedAt - a.updatedAt) };
     });
   }
 
-  /** 只接受已扫描的记录键，Renderer 不能指定任意读取或写入路径。 */
   selected(keys) {
     if (!Array.isArray(keys) || !keys.length || keys.length > MAX_SELECTION) throw new Error('请选择 1 至 200 条会话。');
     return [...new Set(keys)].map((key) => {
@@ -471,6 +560,25 @@ class HistoryService {
   }
 
   /** 修复预览冻结选中会话、索引、配置及数据库行；归档恢复必须单独勾选。 */
+  /** 日期范围外也可能存在重复 ID；修复前只读核对全部日志首行，不能仅依据当前列表。 */
+  async assertUniqueSessionIds(items) {
+    const counts = new Map(items.map((item) => [item.id, 0]));
+    const inspect = async (file) => {
+      await regularFile(file, this.home);
+      let id = null;
+      const result = await readRecords(file, (record) => { if (record.type === 'session_meta') id = record.payload?.id; }, 1);
+      if (result.errors || typeof id !== 'string' || !id) throw new Error('有日志首行无法识别，不能确认会话 ID 唯一性。请执行详细诊断并处理提示后再修复。');
+      if (counts.has(id)) counts.set(id, counts.get(id) + 1);
+    };
+    let batch = [];
+    for await (const file of logicalSessionFiles(this.home)) {
+      batch.push(file);
+      if (batch.length >= SCAN_CONCURRENCY) { await Promise.all(batch.map(inspect)); batch = []; }
+    }
+    await Promise.all(batch.map(inspect));
+    if ([...counts.values()].some((count) => count !== 1)) throw new Error('会话 ID 不唯一或文件已变化，禁止修复；请扫描全部日期和全部聊天检查冲突。');
+  }
+
   async preview(keys, unarchive = false) {
     return this.exclusive(async () => {
       this.plan = null;
@@ -481,6 +589,7 @@ class HistoryService {
       if (context.indexError) throw new Error(context.indexError + '；本工具不会覆盖损坏索引。');
       const items = this.selected(keys);
       if (items.some((item) => isCompressedSession(item.file))) throw new Error('压缩会话不支持元数据修复。请先在 Codex 中打开该会话，恢复为普通日志后重新扫描；可直接浏览、搜索、导出及全量备份恢复。');
+      await this.assertUniqueSessionIds(items);
       const entries = [];
       const db = openDatabase(context.dbPath);
       try {
@@ -546,6 +655,7 @@ class HistoryService {
     const current = await this.context();
     if (current.configHash !== plan.context.configHash || current.dbPath !== plan.context.dbPath ||
         digest(current.indexBuffer || '') !== digest(plan.context.indexBuffer || '')) throw new Error('配置或索引已变化，请重新扫描。');
+    await this.assertUniqueSessionIds(plan.entries);
     for (const entry of plan.entries) {
       await regularFile(entry.file, this.home);
       await safeDestination(entry.target, this.home);
@@ -553,6 +663,133 @@ class HistoryService {
         throw new Error('会话或数据库行已变化，请重新扫描：' + entry.title);
       }
     }
+  }
+
+  /** 局部日志备份只保存原始日志，不伪装成含索引、数据库的完整恢复点。 */
+  async previewLogBackup(options = {}) {
+    return this.exclusive(async () => {
+      this.logBackupPlan = null;
+      const context = await this.context();
+      const entries = [], files = new Set();
+      const add = async (file, expectedStat = null) => {
+        const stat = await regularFile(file, this.home);
+        if (expectedStat && statSignature(expectedStat) !== statSignature(stat)) throw new Error('所选日志已变化，请重新扫描后再备份。');
+        if (!files.has(file)) {
+          files.add(file); entries.push({ file, backupFile: path.relative(this.home, file), signature: statSignature(stat), size: stat.size });
+        }
+      };
+      let range = null;
+      if (options.mode === LOG_BACKUP_MODE.SELECTED) {
+        for (const item of this.selected(options.keys)) {
+          await add(item.file, item.stat);
+          const other = isCompressedSession(item.file) ? logicalSessionPath(item.file) : item.file + '.zst';
+          try { await fsp.lstat(other); } catch (error) { if (error.code === 'ENOENT') continue; throw error; }
+          await add(other);
+        }
+      } else if (options.mode === LOG_BACKUP_MODE.RANGE) {
+        range = dateRange(options);
+        const times = new Map();
+        if (context.dbPath) {
+          const db = openDatabase(context.dbPath);
+          try {
+            const columns = db.prepare('PRAGMA table_info(threads)').all();
+            const fields = ['rollout_path', 'updated_at', 'updated_at_ms'].filter((name) => columns.some((col) => col.name === name));
+            if (fields.includes('rollout_path')) for (const row of db.prepare('SELECT ' + fields.join(', ') + ' FROM threads').all()) {
+              if (row.rollout_path) times.set(logicalSessionPath(path.resolve(row.rollout_path)), row);
+            }
+          } finally { db.close(); }
+        }
+        for (const directory of SESSION_DIRS) for await (const file of sessionFiles(path.join(this.home, directory), true)) {
+          const stat = await regularFile(file, this.home);
+          const time = updatedTime(times.get(logicalSessionPath(path.resolve(file))), stat);
+          if (time >= range.start && time < range.until) await add(file);
+        }
+      } else throw new Error('请选择按日期范围或按已选聊天备份。');
+      if (!entries.length) throw new Error('所选范围没有可备份的聊天日志。');
+      entries.sort((a, b) => a.backupFile.localeCompare(b.backupFile));
+      const bytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+      const token = crypto.randomUUID();
+      this.logBackupPlan = { token, home: this.home, created: Date.now(), entries, mode: options.mode, range, provider: context.provider };
+      return { token, count: entries.length, bytes, mode: options.mode, range,
+        files: entries.slice(0, BACKUP_PREVIEW_LIMIT).map((entry) => entry.backupFile), truncated: entries.length > BACKUP_PREVIEW_LIMIT,
+        backupRoot: this.backupRoot };
+    });
+  }
+
+  async backupLogs(token, name = '', progress = () => {}) {
+    return this.exclusive(async () => {
+      const plan = this.logBackupPlan;
+      if (!plan || plan.token !== token || plan.home !== this.home || Date.now() - plan.created > PLAN_TTL_MS) throw new Error('日志备份预览已失效，请重新预览。');
+      if (typeof name !== 'string' || name.trim().length > MAX_BACKUP_NAME) throw new Error('备份名称最多 80 字。');
+      for (const entry of plan.entries) if (statSignature(await regularFile(entry.file, this.home)) !== entry.signature) throw new Error('预览后的日志发生变化，请重新预览。');
+      const isInside = (root) => {
+        const relative = path.relative(this.home, root);
+        return !relative || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
+      };
+      if (isInside(path.resolve(this.backupRoot))) throw new Error('备份目录不能位于 Codex 数据目录内。');
+      await fsp.mkdir(this.backupRoot, { recursive: true, mode: 0o700 });
+      const root = await fsp.realpath(this.backupRoot);
+      if (isInside(root)) throw new Error('备份目录实际指向 Codex 数据目录内，已停止备份。');
+      const id = crypto.randomUUID(), directory = path.join(root, id);
+      await fsp.mkdir(directory, { mode: 0o700 });
+      this.logBackupPlan = null;
+      const manifest = { version: FORMAT_VERSION, kind: LOG_BACKUP_KIND, id, home: this.home, name: name.trim(),
+        createdAt: new Date().toISOString(), provider: plan.provider, status: FULL_BACKUP_STATUS.COPYING,
+        mode: plan.mode, range: plan.range, count: plan.entries.length, entries: [], bytes: 0,
+        scope: 'selected raw session logs; no indexes, databases, credentials, configuration or attachments' };
+      try {
+        await this.saveManifest(directory, manifest);
+        let lastProgress = 0;
+        for (const entry of plan.entries) {
+          if (statSignature(await regularFile(entry.file, this.home)) !== entry.signature) throw new Error('备份期间源日志发生变化。');
+          const target = path.join(directory, entry.backupFile);
+          await fsp.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+          await fsp.copyFile(entry.file, target, fs.constants.COPYFILE_EXCL);
+          await fsp.chmod(target, 0o600);
+          const hash = await fileHash(target);
+          if (hash !== await fileHash(entry.file) || statSignature(await regularFile(entry.file, this.home)) !== entry.signature) throw new Error('复制期间源日志发生变化。');
+          const size = (await fsp.stat(target)).size;
+          manifest.entries.push({ source: entry.file, backupFile: entry.backupFile, kind: BACKUP_FILE_KIND.SESSION, size, sha256: hash });
+          manifest.bytes += size;
+          if (Date.now() - lastProgress >= BACKUP_PROGRESS_INTERVAL_MS || manifest.entries.length === plan.entries.length) {
+            lastProgress = Date.now(); progress({ completed: manifest.entries.length, total: plan.entries.length, kind: LOG_BACKUP_KIND });
+          }
+        }
+        progress({ completed: manifest.entries.length, total: plan.entries.length, kind: LOG_BACKUP_KIND, verifying: true });
+        for (const entry of plan.entries) if (statSignature(await regularFile(entry.file, this.home)) !== entry.signature) throw new Error('备份期间所选日志发生变化。');
+        manifest.status = FULL_BACKUP_STATUS.COMPLETED; manifest.completedAt = new Date().toISOString();
+        await this.saveManifest(directory, manifest);
+        return { id, directory, count: manifest.count, files: manifest.entries.length, bytes: manifest.bytes };
+      } catch (error) {
+        manifest.status = FULL_BACKUP_STATUS.FAILED; manifest.error = error.message;
+        let detail = '';
+        try { await this.saveManifest(directory, manifest); } catch (failure) { detail = '；失败状态保存失败：' + failure.message; }
+        throw new Error('日志备份未完成：' + error.message + detail + '。部分文件保留在：' + directory);
+      }
+    });
+  }
+
+  /** 独立校验备份副本，不读取或改写当前聊天，不将局部备份交给全量恢复。 */
+  async verifyLogBackup(id) {
+    return this.exclusive(async () => {
+      const directory = await this.backupDirectory(id);
+      const manifest = JSON.parse(await fsp.readFile(path.join(directory, 'manifest.json'), 'utf8'));
+      if (manifest.kind !== LOG_BACKUP_KIND || manifest.status !== FULL_BACKUP_STATUS.COMPLETED ||
+          !Array.isArray(manifest.entries) || !manifest.entries.length || manifest.count !== manifest.entries.length) throw new Error('只能校验已完成且清单有效的日志备份。');
+      let bytes = 0;
+      const seen = new Set();
+      for (const entry of manifest.entries) {
+        if (typeof entry.backupFile !== 'string' || !isSessionFile(entry.backupFile) || seen.has(entry.backupFile) ||
+            entry.kind !== BACKUP_FILE_KIND.SESSION || !Number.isSafeInteger(entry.size) || entry.size < 0 ||
+            typeof entry.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(entry.sha256)) throw new Error('日志备份清单字段无效。');
+        seen.add(entry.backupFile);
+        const file = path.resolve(directory, entry.backupFile);
+        const stat = await regularFile(file, directory);
+        if (stat.size !== entry.size || await fileHash(file) !== entry.sha256) throw new Error('日志备份副本校验失败：' + entry.backupFile);
+        bytes += stat.size;
+      }
+      return { files: manifest.entries.length, bytes };
+    });
   }
 
   /** 全量备份清单独立于 UI 扫描及选中项，保留原始 JSONL，包括损坏记录。 */
@@ -852,7 +1089,12 @@ class HistoryService {
     return { directory, manifest };
   }
 
-  async backups() {
+  async backups(options = {}) {
+    const range = options.from || options.to ? dateRange(options) : null;
+    const kind = options.kind || 'all', status = options.status || 'all';
+    if (!BACKUP_KINDS.has(kind) || !BACKUP_FILTER_STATUSES.has(status)) throw new Error('备份筛选条件无效。');
+    if (options.query != null && typeof options.query !== 'string') throw new Error('备份搜索条件无效。');
+    const query = (options.query || '').trim().toLocaleLowerCase();
     const list = [];
     let entries;
     try { entries = await fsp.readdir(this.backupRoot, { withFileTypes: true }); }
@@ -865,10 +1107,16 @@ class HistoryService {
         const manifest = JSON.parse(data.toString('utf8'));
         if (manifest.home === this.home) list.push({ id: manifest.id, createdAt: manifest.createdAt, status: manifest.status,
           count: manifest.kind === FULL_BACKUP_KIND ? manifest.count : manifest.entries.length,
-          kind: manifest.kind || 'repair', bytes: manifest.bytes || 0, provider: manifest.provider });
+            kind: manifest.kind || 'repair', bytes: manifest.bytes || 0, provider: manifest.provider,
+            name: typeof manifest.name === 'string' ? manifest.name : '', range: manifest.kind === LOG_BACKUP_KIND ? manifest.range : null });
       } catch { list.push({ id: entry.name, status: 'invalid', count: 0, createdAt: '', provider: '备份清单损坏' }); }
     }
-    return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return list.filter((item) => {
+      const time = Date.parse(item.createdAt);
+      return (!range || (time >= range.start && time < range.until)) && (kind === 'all' || item.kind === kind) &&
+        (status === 'all' || (status === 'attention' ? BACKUP_ATTENTION_STATUSES.has(item.status) : item.status === status)) &&
+        (!query || [item.name, item.id].some((value) => String(value || '').toLocaleLowerCase().includes(query)));
+    }).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
   }
 
   search(query) { return this.exclusive(() => require('./history-tools').searchHistory(this, query)); }
@@ -1041,7 +1289,7 @@ class HistoryService {
         if (generation !== this.watchGeneration) return;
         if (current !== previous) {
           if (this.busy) return;
-          const report = await this.scan();
+          const report = await this.scan(this.scanOptions || {});
           if (generation !== this.watchGeneration) return;
           previous = current;
           const suspicious = report.records.filter((item) => item.issues.some((issue) => issue.includes('供应商不一致'))).length;
@@ -1063,4 +1311,4 @@ class HistoryService {
   }
 }
 
-module.exports = { HistoryService, readRecords, sessionFiles, logicalSessionFiles, isSessionFile, regularFile, safeDestination, fileHash, openDatabase, messageText, visibleMessage };
+module.exports = { dateRange, HistoryService, readRecords, sessionFiles, logicalSessionFiles, isSessionFile, regularFile, safeDestination, fileHash, openDatabase, messageText, visibleMessage };

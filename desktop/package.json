@@ -27,6 +27,11 @@
       "ui/**",
       "package.json",
       "assets/icon.png",
+      "assets/ccusage-config.json",
+      "assets/ccusage-LICENSE.txt",
+      "app-server-client.js",
+      "official-quota.js",
+      "ccusage-service.js",
       "history-service.js",
       "project-membership.js",
       "speed-service.js",
@@ -36,6 +41,7 @@
       "history-tools.js",
       "full-restore.js"
     ],
+    "asarUnpack": ["node_modules/@ccusage/**", "assets/ccusage-config.json"],
     "extraResources": [
       {
         "from": "../local/codex-quota.js",
@@ -60,6 +66,7 @@
     }
   },
   "dependencies": {
+    "ccusage": "20.0.50",
     "smol-toml": "1.9.0"
   }
 }

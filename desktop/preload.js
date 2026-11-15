@@ -7,6 +7,7 @@ contextBridge.exposeInMainWorld('quotaApp', {
   refresh: () => ipcRenderer.invoke('quota:refresh'),
   accounts: () => ipcRenderer.invoke('quota:accounts'),
   accountHistory: (key, before = null) => ipcRenderer.invoke('quota:account-history', key, before),
+  renameAccount: (key, alias) => ipcRenderer.invoke('quota:account-rename', key, alias),
   openUsage: () => ipcRenderer.invoke('quota:open-usage'),
   serviceStatus: () => ipcRenderer.invoke('quota:service-status'),
   openStatus: () => ipcRenderer.invoke('quota:open-status'),
@@ -28,13 +29,14 @@ contextBridge.exposeInMainWorld('historyApp', {
   info: () => ipcRenderer.invoke('history:info'),
   chooseHome: () => ipcRenderer.invoke('history:choose-home'),
   chooseDatabase: () => ipcRenderer.invoke('history:choose-database'),
-  scan: () => ipcRenderer.invoke('history:scan'),
+  scan: (options) => ipcRenderer.invoke('history:scan', options),
   inspectProjects: (options) => ipcRenderer.invoke('history:project-inspect', options),
   previewProjects: (ids) => ipcRenderer.invoke('history:project-preview', ids),
   applyProjects: (token) => ipcRenderer.invoke('history:project-apply', token),
   restoreProjects: (id) => ipcRenderer.invoke('history:project-restore', id),
   speed: (options) => ipcRenderer.invoke('history:speed', options),
   usage: (options) => ipcRenderer.invoke('history:usage', options),
+  ccusage: (options) => ipcRenderer.invoke('history:ccusage', options),
   search: (query) => ipcRenderer.invoke('history:search', query),
   storage: () => ipcRenderer.invoke('history:storage'),
   previewFullRestore: (id) => ipcRenderer.invoke('history:preview-full-restore', id),
@@ -42,7 +44,10 @@ contextBridge.exposeInMainWorld('historyApp', {
   read: (key) => ipcRenderer.invoke('history:read', key),
   preview: (keys, unarchive) => ipcRenderer.invoke('history:preview', keys, unarchive),
   apply: (token) => ipcRenderer.invoke('history:apply', token),
-  backups: () => ipcRenderer.invoke('history:backups'),
+  backups: (options) => ipcRenderer.invoke('history:backups', options),
+  previewLogBackup: (options) => ipcRenderer.invoke('history:preview-log-backup', options),
+  backupLogs: (token, name) => ipcRenderer.invoke('history:backup-logs', token, name),
+  verifyLogBackup: (id) => ipcRenderer.invoke('history:verify-log-backup', id),
   backupAll: () => ipcRenderer.invoke('history:backup-all'),
   openBackup: (id) => ipcRenderer.invoke('history:open-backup', id),
   openBackups: () => ipcRenderer.invoke('history:open-backups'),
@@ -58,5 +63,10 @@ contextBridge.exposeInMainWorld('historyApp', {
     const listener = (_event, progress) => callback(progress);
     ipcRenderer.on('history:backup-progress', listener);
     return () => ipcRenderer.removeListener('history:backup-progress', listener);
+  },
+  onScanProgress: (callback) => {
+    const listener = (_event, progress) => callback(progress);
+    ipcRenderer.on('history:scan-progress', listener);
+    return () => ipcRenderer.removeListener('history:scan-progress', listener);
   },
 });

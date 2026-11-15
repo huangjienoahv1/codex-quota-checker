@@ -7,11 +7,15 @@ const { pathToFileURL } = require('node:url');
 const CORE_PATH = app.isPackaged
   ? path.join(process.resourcesPath, 'codex-quota.js')
   : path.join(__dirname, '..', 'local', 'codex-quota.js');
-const { queryQuota } = require(CORE_PATH);
+const quotaCore = require(CORE_PATH);
+const { createOfficialQuery } = require('./official-quota');
+const queryQuota = createOfficialQuery(quotaCore);
+const { closeAppServers } = require('./app-server-client');
+const { readCcusage } = require('./ccusage-service');
 const { HistoryService } = require('./history-service');
 const { ProjectMembershipService } = require('./project-membership');
 const { createSpeedScanner } = require('./speed-service');
-const { MonitorService } = require('./monitor-service');
+const { MonitorService, ResetRecheck } = require('./monitor-service');
 const { AccountStore } = require('./account-store');
 const { createStatusReader, STATUS_URL } = require('./status-service');
 const readStatus = createStatusReader((url, options) => net.fetch(url, options));
@@ -37,6 +41,9 @@ const MINUTE_MS = 60000;
 const REMINDER_INTERVAL_MS = 60 * MINUTE_MS;
 const NOTIFICATION_TIMEOUT_MS = 10000;
 const MAX_EXPORT_CHARS = 20 * 1024 * 1024;
+const recheck = new ResetRecheck(quotaCore.readQuotaIdentity, (identity) => refreshQuota({ expectedIdentityKey: identity }), (message) => {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:monitor-notice', message);
+});
 
 /** 固定 IPC 包装：历史错误作为结构化结果返回，不让页面依赖 Electron 异常前缀。 */
 function historyHandler(name, action) {
@@ -65,6 +72,7 @@ function registerHistory() {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:notice', notice);
   });
   historyHandler('info', () => ({ home: history.home, backupRoot: history.backupRoot }));
+  historyHandler('ccusage', (options) => history.exclusive(() => readCcusage(history.home, options)));
   const projects = new ProjectMembershipService(history);
   historyHandler('project-inspect', (options) => history.exclusive(() => projects.inspect(options)));
   historyHandler('project-preview', (ids) => history.exclusive(() => projects.preview(ids)));
@@ -80,7 +88,9 @@ function registerHistory() {
     const result = await dialog.showOpenDialog(mainWindow, { title: '选择 Codex 数据目录（包含 sessions 的 .codex 文件夹）', properties: ['openDirectory'] });
     return result.canceled ? null : history.setHome(result.filePaths[0]);
   });
-  historyHandler('scan', () => history.scan());
+  historyHandler('scan', (options) => history.scan(options, (progress) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:scan-progress', progress);
+  }));
   historyHandler('speed', (options) => history.exclusive(() => scanSpeed(history.home, { days: options?.days })));
   historyHandler('usage', (options) => history.exclusive(() => scanSpeed(history.home, { days: options?.days, metric: 'usage' })));
   historyHandler('search', (query) => history.search(query));
@@ -107,7 +117,12 @@ function registerHistory() {
     if (!(await confirmHistoryWrite('执行选中会话修复'))) return { canceled: true };
     return history.apply(token);
   });
-  historyHandler('backups', () => history.backups());
+  historyHandler('backups', (options) => history.backups(options));
+  historyHandler('preview-log-backup', (options) => history.previewLogBackup(options));
+  historyHandler('backup-logs', (token, name) => history.backupLogs(token, name, (progress) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:backup-progress', progress);
+  }));
+  historyHandler('verify-log-backup', (id) => history.verifyLogBackup(id));
   historyHandler('backup-all', () => history.backupAll((progress) => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('history:backup-progress', progress);
   }));
@@ -184,10 +199,13 @@ function createWindow() {
 }
 
 /** 手动和定时刷新合并查询，通知只依据成功的实际响应。 */
-function refreshQuota() {
+function refreshQuota(options = {}) {
+  if (options.expectedIdentityKey && quotaCore.readQuotaIdentity().identityKey !== options.expectedIdentityKey) {
+    return Promise.reject(Object.assign(new Error('账号已切换，取消重置复查。'), { code: 'ACCOUNT_CHANGED' }));
+  }
   if (!pendingQuery) {
     const requestedGeneration = generation;
-    pendingQuery = queryQuota({ includeFeatures: true, includeIdentity: true })
+    pendingQuery = queryQuota(options)
       .then(async (data) => {
         const result = { ...data, fetchedAt: Date.now() };
         accountRecordError = null;
@@ -199,6 +217,7 @@ function refreshQuota() {
         if (requestedGeneration === generation) {
           try { await monitor.observe(result); }
           catch (error) { result.monitor_error = '通知或监控检查点保存失败：' + error.message; }
+          recheck.schedule(result, monitor.settings);
         }
         if (tray) {
           const windows = result.usage?.rate_limit;
@@ -236,6 +255,7 @@ async function checkBackupReminder() {
 
 function configureMonitor() {
   generation++;
+  recheck.cancel();
   clearInterval(refreshTimer); clearInterval(reminderTimer);
   const settings = monitor.settings;
   if (settings.tray && !tray) {
@@ -280,6 +300,11 @@ if (!app.requestSingleInstanceLock()) {
       try { return { ok: true, data: accounts.history(key, before) }; }
       catch (error) { return { ok: false, error: error.message }; }
     });
+    ipcMain.handle('quota:account-rename', (event, key, alias) => {
+      checkSender(event);
+      try { accounts.rename(key, alias); return { ok: true }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    });
     monitor = new MonitorService(path.join(app.getPath('userData'), 'monitor-settings.json'), async (title, body) => {
       if (!Notification.isSupported()) throw new Error('当前系统不支持桌面通知');
       const notification = new Notification({ title, body, icon: path.join(__dirname, 'assets', 'icon.png') });
@@ -322,5 +347,5 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
   });
   app.on('window-all-closed', () => { if (!tray) app.quit(); });
-  app.on('before-quit', () => { quitting = true; clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); accounts?.close(); });
+  app.on('before-quit', () => { quitting = true; recheck.cancel(); closeAppServers(); clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); accounts?.close(); });
 }
