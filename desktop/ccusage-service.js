@@ -3,8 +3,8 @@
 /** 固定版本原生统计工具：只读取所选目录，离线运行，不加载用户级 ccusage 配置。 */
 const path = require('node:path');
 const { promisify } = require('node:util');
+const { dependencies } = require('./package.json');
 const execFile = promisify(require('node:child_process').execFile);
-const VERSION = '20.0.50';
 const TIMEOUT_MS = 60000;
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const MAX_ROWS = 366;
@@ -29,7 +29,7 @@ function normalizeReport(data) {
     if (!Number.isSafeInteger(totals[key])) throw new Error('ccusage 用量总数超过可精确展示范围。');
   }
   rows.sort((a, b) => b.date.localeCompare(a.date));
-  return { rows: rows.slice(0, MAX_ROWS), totalRows: rows.length, totals, version: VERSION };
+  return { rows: rows.slice(0, MAX_ROWS), totalRows: rows.length, totals, version: dependencies.ccusage };
 }
 
 async function readCcusage(home, options) {

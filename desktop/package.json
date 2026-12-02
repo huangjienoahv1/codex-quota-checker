@@ -11,8 +11,8 @@
     "build:mac": "electron-builder --mac zip"
   },
   "devDependencies": {
-    "electron": "44.5.1",
-    "electron-builder": "26.15.3"
+    "electron": "45.4.1",
+    "electron-builder": "26.18.1"
   },
   "build": {
     "appId": "com.huangjie.codexquota",
@@ -66,7 +66,7 @@
     }
   },
   "dependencies": {
-    "ccusage": "20.0.50",
-    "smol-toml": "1.9.0"
+    "ccusage": "20.0.51",
+    "smol-toml": "1.9.1"
   }
 }
