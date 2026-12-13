@@ -16,6 +16,7 @@ import {
   EXPIRING_SOON_MS,
   CACHE_MAX_AGE_MS,
   QUERY_MESSAGE,
+  PRO_MESSAGE,
   UPDATE_MESSAGE,
   SETTINGS_KEY, SETTINGS_MESSAGE, REFRESH_INTERVALS, normalizeRefreshSettings,
   PLAN_TYPE_NAMES,
@@ -28,6 +29,10 @@ import {
 const OFFICIAL_USAGE_URL = 'https://chatgpt.com/codex/cloud/settings/analytics#usage';
 let loading = false;
 let requestedAccountId = null;
+const proPanel = window.createProPanel((scope, options) => {
+  const [userId, accountId] = JSON.parse(scope);
+  return chrome.runtime.sendMessage({ type: PRO_MESSAGE, userId, accountId, options });
+});
 
 /** 每秒刷新倒计时的定时器句柄；每次重新渲染前先清掉旧定时器 */
 let countdownTimer = null;
@@ -184,6 +189,9 @@ function renderCredits(usage, creditsData, creditsError) {
 
 /** 次数配额没有总量，不推算百分比；缺失、失败和缓存均明确展示。 */
 function renderFeatureLimits(snapshot) {
+  const scope = snapshot.userId && snapshot.accountId ? JSON.stringify([snapshot.userId, snapshot.accountId]) : null;
+  const warning = snapshot.featuresPending ? '正在查询 Pro 限制…' : snapshot.featuresError || '未获取到模型限制，请刷新。';
+  proPanel.update(scope, snapshot.proLimits || { warning }, Boolean(snapshot.cached || snapshot.lastError));
   const status = document.getElementById('feature-status');
   const list = document.getElementById('feature-rows');
   list.replaceChildren();
@@ -205,6 +213,7 @@ function renderFeatureLimits(snapshot) {
 
 /** 每秒刷新一次：窗口重置倒计时 + 每张重置卡的到期倒计时 */
 function updateCountdowns() {
+  proPanel.tick();
   if (!viewState) {
     return;
   }
@@ -327,6 +336,7 @@ function renderQuota(snapshot) {
 
 /** 显示错误信息 */
 function showError(message) {
+  proPanel.update(null, null);
   const statusEl = document.getElementById('status');
   statusEl.hidden = false;
   statusEl.className = 'error';
@@ -367,6 +377,7 @@ function receiveSnapshot(snapshot) {
       snapshot.accountId !== requestedAccountId) return;
   renderAccounts(snapshot.accounts || [], snapshot.accountId);
   if (snapshot.clearContent) {
+    proPanel.update(null, null);
     document.getElementById('content').hidden = true;
     if (countdownTimer) clearInterval(countdownTimer);
     countdownTimer = null;

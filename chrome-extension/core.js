@@ -1,5 +1,7 @@
 'use strict';
 
+import { readProLimits } from './pro-quota.mjs';
+
 /**
  * Codex 额度查询插件——共享核心模块
  *
@@ -62,6 +64,7 @@ export const CACHE_KEY = 'lastQuota';
 export const SELECTION_KEY = 'selectedAccount';
 export const QUERY_STATUS_KEY = 'lastQueryStatus';
 export const QUERY_MESSAGE = 'quota-query';
+export const PRO_MESSAGE = 'quota-estimate-pro';
 export const UPDATE_MESSAGE = 'quota-update';
 export const SETTINGS_KEY = 'refreshSettings';
 export const SETTINGS_MESSAGE = 'quota-settings';
@@ -297,5 +300,7 @@ export async function fetchFeatureLimits(token, accountId) {
   const headers = { Authorization: `Bearer ${token}`, Accept: 'application/json', 'Content-Type': 'application/json', 'chatgpt-account-id': accountId };
   const data = await requestJson(FEATURES_URL, { credentials: 'include', headers, method: 'POST', body: JSON.stringify({ conversation_id: null, gizmo_id: null, requested_default_model: null, timezone_offset_min: new Date().getTimezoneOffset() }) }, 'ChatGPT 功能额度接口');
   if (data.account_id && data.account_id !== accountId) throw new Error('功能额度返回的账户与所选账户不一致。');
-  return normalizeFeatureLimits(data);
+  const proLimits = readProLimits(data);
+  try { return { features: normalizeFeatureLimits(data), proLimits }; }
+  catch (error) { return { features: null, featuresError: error.message, proLimits }; }
 }

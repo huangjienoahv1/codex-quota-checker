@@ -93,6 +93,16 @@
       font-size: 12px;
     }
     .credits .credits-error { color: #f28b82; }
+    #pro-panel { line-height: 1.55; }
+    #pro-panel .pro-server { white-space: pre-line; margin: 4px 0; color: #bdc1c6; }
+    #pro-panel .pro-warning { color: #fdd663; }
+    #pro-panel .pro-estimate:not(:empty) { padding: 8px; margin: 6px 0; border-radius: 6px; background: #303236; }
+    #pro-panel summary { color: #8ab4f8; }
+    #pro-panel .hint { color: #bdc1c6; margin: 4px 0 8px; }
+    .pro-controls label { display: flex; align-items: center; justify-content: space-between; margin: 6px 0; }
+    .pro-controls input, .pro-controls select, .pro-controls button { font: inherit; border-radius: 5px; padding: 5px; box-sizing: border-box; border: 1px solid #5f6368; background: #35373b; color: #e8eaed; width: 218px; }
+    .pro-controls button { width: 100%; cursor: pointer; }
+    .pro-controls :disabled { opacity: .65; cursor: default; }
     .credits ul { list-style: none; margin: 6px 0 0; padding: 0; }
     .credits details { padding: 3px 0; }
     .credits summary {
@@ -193,6 +203,7 @@
       <div id="feature-rows"></div>
     </section>
 
+    <section class="credits" id="pro-panel" aria-label="ChatGPT Pro 消息" hidden><strong>ChatGPT Pro 消息</strong></section>
     <div class="extra" id="models" hidden></div>
     <div class="extra" id="credits-balance" hidden></div>
 
@@ -207,6 +218,7 @@
     </div>
   </div>
 
+  <script src="pro-panel.js"></script>
   <script type="module" src="popup.js"></script>
 </body>
 </html>

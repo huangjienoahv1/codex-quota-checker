@@ -16,6 +16,7 @@ let result = null;
 let countdowns = [];
 let paceWindows = [];
 const element = (id) => document.getElementById(id);
+const proPanel = window.createProPanel((key, options) => window.quotaApp.estimatePro(key, options));
 
 /** 本地时间显示；时刻缺失时明确显示未知，不推测到期时间。 */
 function dateText(ms) {
@@ -128,6 +129,11 @@ function renderExtraQuota(data) {
 
 /** 显示 ChatGPT 剩余次数，不将独立功能额度并入 Codex 百分比。 */
 function renderFeatureLimits(data) {
+  if (data) {
+    proPanel.update(data.identityKey || null, data.proLimits || { warning: data.features_error || '未获取到模型限制。' });
+  } else {
+    element('pro-panel').hidden = true;
+  }
   const list = element('feature-quota-rows'); list.replaceChildren();
   element('feature-quota-status').textContent = !data ? '等待查询' : data.features_error
     ? '获取失败：' + data.features_error : '以接口实际返回的剩余次数为准';
@@ -191,6 +197,7 @@ function renderCredits() {
 
 /** 更新倒计时和即将到期提示，卡片有效性仍以本次官方接口结果为准。 */
 function tick() {
+  proPanel.tick();
   paceWindows.forEach((item) => renderPace(item.element, item.win));
   countdowns.forEach((item) => {
     const remaining = item.time - Date.now();
@@ -259,6 +266,7 @@ async function refresh(snapshot = null) {
     element('email').textContent = '未能获取账号信息';
     element('updated').textContent = '查询失败';
     element('feature-quota-status').textContent = '未能完成查询，请刷新';
+    proPanel.update(null, null);
     element('card-count').textContent = '未查询';
     element('status').textContent = '请处理上方提示后重新刷新';
   } finally {

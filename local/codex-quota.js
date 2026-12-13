@@ -373,6 +373,7 @@ async function queryQuota({ includeFeatures = false, includeIdentity = false, in
       if (result.value?.account_id && result.value.account_id !== auth.tokens.account_id) {
         throw new Error('接口返回的账户与当前登录账户不一致。');
       }
+      if (key === 'features') output.proLimits = proQuotaModule().readProLimits(result.value);
       const normalized = validator(result.value);
       if (key === 'features') {
         output.features = normalized;
@@ -410,6 +411,29 @@ function readQuotaIdentity(email = null, accountId = undefined) {
   return identityFromAuth(auth, email, accountId ?? auth?.tokens?.account_id);
 }
 
+/** 插件与桌面共用同一统计实现。默认 CLI 和独立 SEA 不加载它。 */
+function proQuotaModule() {
+  const base = __dirname === process.resourcesPath ? __dirname : path.dirname(__dirname);
+  return require(path.join(base, 'chrome-extension', 'pro-quota.mjs'));
+}
+
+/** 只接受当前额度快照对应的身份。查询期间固定使用同一凭据，结束后再次核对。 */
+async function estimateProUsage(identityKey, options) {
+  const auth = readCodexAuth();
+  const changed = '登录账号已变化或身份不明，请先刷新额度。';
+  if (!identityKey || !auth?.tokens?.access_token || (auth.auth_mode && auth.auth_mode !== 'chatgpt') ||
+      identityFromAuth(auth).identityKey !== identityKey) throw new Error(changed);
+  const { access_token: token, account_id: accountId } = auth.tokens;
+  let userId;
+  try {
+    const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    userId = claims['https://api.openai.com/auth']?.chatgpt_user_id;
+  } catch { /* 不透明令牌无法核对共享聊天的所有者，统计时排除。 */ }
+  const summary = await proQuotaModule().estimateProUsage({ token, accountId, userId }, options);
+  if (readQuotaIdentity().identityKey !== identityKey) throw new Error(changed);
+  return summary;
+}
+
 /** 执行命令行查询：保持 JSON 输出、失败退出码与重置卡部分失败的原有约定。 */
 async function runQuota() {
   const output = await queryQuota();
@@ -440,5 +464,5 @@ async function main() {
 }
 
 // 作为桌面主进程模块加载时不触发命令行查询。SEA 入口没有父模块。
-module.exports = { queryQuota, quotaWindowLabel, validateUsage, readQuotaIdentity };
+module.exports = { queryQuota, quotaWindowLabel, validateUsage, readQuotaIdentity, estimateProUsage };
 if (!module.parent) main();

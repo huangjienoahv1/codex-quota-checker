@@ -104,6 +104,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .reset-row { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-top: 22px; padding-top: 13px; border-top: 1px solid var(--border); font-size: 12px; }
 .countdown { text-align: right; }
 .credits { margin-top: 24px; }
+#pro-panel { margin-top: 14px; }
+#pro-panel summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+#pro-panel .pro-server { white-space: pre-line; color: var(--muted); margin: 8px 0 12px; }
+#pro-panel .pro-warning { color: var(--amber); }
+#pro-panel .pro-estimate:not(:empty) { margin: 12px 0; padding: 12px; border-radius: 8px; background: var(--subtle); }
+#pro-panel .hint { margin: 6px 0 0; }
+.pro-controls { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin: 14px 0; }
+.pro-controls label { display: grid; gap: 5px; font-size: 12px; color: var(--muted); }
+.pro-controls input, .pro-controls select { min-height: 38px; padding: 6px 10px; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: 6px; }
+.pro-controls input[type="number"] { width: 100px; }
 .section-title { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 14px; }
 .section-title h2 { font-size: 21px; }
 .hint { font-size: 12px; margin-bottom: 14px; }

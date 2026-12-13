@@ -7,6 +7,8 @@ on:
       - 'codex/**'
     paths:
       - 'local/codex-quota.js'
+      - 'chrome-extension/pro-quota.mjs'
+      - 'chrome-extension/pro-panel.js'
       - 'scripts/build-exe.js'
       - 'sea-config.json'
       - '.github/workflows/build-native.yml'

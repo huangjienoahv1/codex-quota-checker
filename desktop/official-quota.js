@@ -106,6 +106,7 @@ function createOfficialQuery(core, connect = connectAppServer) {
         const after = core.readQuotaIdentity(accountEmail, result.accountId);
         if (features.accountId !== result.accountId || after.identityKey !== result.identityKey || (features.identityKey && features.identityKey !== result.identityKey)) throw Object.assign(new Error('查询期间账号发生变化，请重新刷新。'), { code: 'ACCOUNT_CHANGED' });
         result.features = features.features; result.features_error = features.features_error;
+        result.proLimits = features.proLimits;
       }
     } catch (error) {
       if (error.code === 'ACCOUNT_CHANGED') throw error;

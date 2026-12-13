@@ -8,15 +8,17 @@
  */
 import {
   ACCOUNT_SELECTION_REQUIRED, CACHE_KEY, CACHE_MAX_AGE_MS, SELECTION_KEY, QUERY_STATUS_KEY,
-  QUERY_MESSAGE, UPDATE_MESSAGE, SETTINGS_KEY, SETTINGS_MESSAGE,
+  QUERY_MESSAGE, UPDATE_MESSAGE, SETTINGS_KEY, SETTINGS_MESSAGE, PRO_MESSAGE,
   REFRESH_INTERVALS, normalizeRefreshSettings,
   fetchAccount, fetchSessionToken, fetchUsage,
   fetchCredits, fetchFeatureLimits, applyBadge, validateUsage, validateCredits,
 } from './core.js';
+import { estimateProUsage } from './pro-quota.mjs';
 
 const ALARM_NAME = 'badge-refresh';
 let inFlight = null;
 let currentSnapshot = null;
+let estimatingPro = false;
 let alarmTask = Promise.resolve();
 
 /** 广播已确认身份的快照；弹窗关闭时没有监听者属于正常情况。 */
@@ -113,7 +115,9 @@ async function refreshBadgeAndCache(selectedId) {
       ['credits', fetchCredits], ['features', fetchFeatureLimits],
     ].map(async ([key, fetchData]) => {
       try {
-        snapshot[key] = await fetchData(session.accessToken, scope.accountId);
+        const data = await fetchData(session.accessToken, scope.accountId);
+        if (key === 'features') Object.assign(snapshot, data);
+        else snapshot[key] = data;
         snapshot[key + 'SavedAt'] = Date.now();
       } catch (err) {
         snapshot[key + 'Error'] = err.message;
@@ -211,8 +215,35 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) refreshFromEvent();
 });
 
+/** 历史只在弹窗明确请求后读取，不随闹钟执行，不写入额度缓存。 */
+async function estimateCurrentPro({ userId, accountId, options }) {
+  async function checkScope() {
+    const session = await fetchSessionToken();
+    const selected = (await chrome.storage.local.get(SELECTION_KEY))[SELECTION_KEY];
+    if (!userId || !accountId || (session.user?.id || session.user?.email) !== userId ||
+        selected?.userId !== userId || selected.accountId !== accountId) {
+      throw new Error('当前登录用户或所选账户已改变，请刷新后重试。');
+    }
+    return session;
+  }
+  if (estimatingPro) throw new Error('正在统计 Pro 次数，请稍后重试。');
+  estimatingPro = true;
+  try {
+    const session = await checkScope();
+    const summary = await estimateProUsage({ token: session.accessToken, accountId, userId: session.user.id, web: true }, options);
+    await checkScope();
+    return summary;
+  } finally { estimatingPro = false; }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || !message) return false;
+  if (message.type === PRO_MESSAGE) {
+    if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+    estimateCurrentPro(message).then((data) => sendResponse({ ok: true, data }))
+      .catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (message.type === SETTINGS_MESSAGE) {
     const settings = message.settings;
     if (!settings || typeof settings.enabled !== 'boolean' ||

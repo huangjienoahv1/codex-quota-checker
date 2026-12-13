@@ -26,6 +26,8 @@ const PAGE_URL = pathToFileURL(PAGE_PATH).href;
 const USAGE_URL = 'https://chatgpt.com/codex/cloud/settings/analytics#usage';
 let mainWindow = null;
 let pendingQuery = null;
+let estimatingPro = false;
+let currentQuotaIdentity = null;
 let history = null;
 let monitor = null;
 let monitorLoadError = null;
@@ -229,6 +231,7 @@ function refreshQuota(options = {}) {
       .catch((error) => ({ usage_error: error.message }))
       .then((result) => {
         lastQueryFailed = Boolean(result.usage_error);
+        currentQuotaIdentity = lastQueryFailed ? null : result.identityKey;
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update', result);
         return result;
       })
@@ -325,6 +328,18 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle('quota:refresh', (event) => {
       checkSender(event);
       return refreshQuota();
+    });
+    ipcMain.handle('quota:estimate-pro', async (event, identityKey, options) => {
+      checkSender(event);
+      if (!identityKey || identityKey !== currentQuotaIdentity) return { ok: false, error: '请先刷新当前账号的额度。' };
+      if (estimatingPro) return { ok: false, error: '正在统计 Pro 次数，请稍后重试。' };
+      estimatingPro = true;
+      try {
+        const data = await quotaCore.estimateProUsage(identityKey, options);
+        if (identityKey !== currentQuotaIdentity) throw new Error('账号已切换，请重新查询。');
+        return { ok: true, data };
+      } catch (error) { return { ok: false, error: error.message }; }
+      finally { estimatingPro = false; }
     });
     ipcMain.handle('quota:open-usage', (event) => {
       checkSender(event);

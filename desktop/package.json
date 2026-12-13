@@ -44,6 +44,11 @@
     "asarUnpack": ["node_modules/@ccusage/**", "assets/ccusage-config.json"],
     "extraResources": [
       {
+        "from": "../chrome-extension",
+        "to": "chrome-extension",
+        "filter": ["pro-quota.mjs", "pro-panel.js"]
+      },
+      {
         "from": "../local/codex-quota.js",
         "to": "codex-quota.js"
       },
