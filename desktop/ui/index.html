@@ -73,8 +73,12 @@
     <section id="pro-panel" class="quota-card" aria-labelledby="pro-heading" hidden><h2 id="pro-heading">ChatGPT Pro 消息</h2></section>
     <section class="credits" aria-labelledby="official-activity-title"><div class="section-title"><h2 id="official-activity-title">官方用量统计</h2></div><p id="official-activity-status" class="hint" role="status">随额度查询更新</p><div id="official-activity-summary" class="speed-metrics"></div><details id="official-activity-days" hidden><summary>官方每日 token 统计</summary><div class="speed-table"><table><thead><tr><th scope="col">官方统计日期</th><th scope="col">Token</th></tr></thead><tbody id="official-activity-rows"></tbody></table></div><p id="official-activity-count" class="hint"></p></details><p class="hint">官方统计与本地日志的覆盖范围不同；未提供的字段显示“未提供”，不换算订阅剩余额度。</p></section>
     <section id="extra-quota" class="credits" hidden aria-labelledby="extra-quota-title"><div class="section-title"><h2 id="extra-quota-title">模型专属额度</h2></div><p class="hint">独立于通用额度，仅显示接口实际提供的窗口</p><div id="extra-quota-windows" class="windows"></div><p id="extra-quota-warning" class="hint" role="status" hidden></p></section>
-    <section class="credits" aria-labelledby="credits-title"><div class="section-title"><h2 id="credits-title">重置卡</h2><span class="badge" id="card-count">等待查询</span><p class="hint section-note">按到期时间排序</p></div><div id="cards"><div class="empty">正在获取可用重置卡…</div></div></section>
-    <footer><span class="usage-note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H5v20h14V7l-5-5Zm0 0v5h5M8 12h8m-8 4h5"/></svg>重置卡使用请前往官方用量页</span><button class="small" id="open-usage"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7-11 11M10 3H3v18h18v-7"/></svg>打开官方用量页</button></footer>
+    <section class="credits" aria-labelledby="credits-title">
+      <div class="section-title"><h2 id="credits-title">重置卡</h2><span class="badge" id="card-count">等待查询</span><p class="hint section-note">按到期时间排序</p></div>
+      <div id="reset-status" role="status" class="message" hidden></div>
+      <div id="cards"><div class="empty">正在获取可用重置卡…</div></div>
+    </section>
+    <footer><span class="usage-note"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2H5v20h14V7l-5-5Zm0 0v5h5M8 12h8m-8 4h5"/></svg>仅当前账号可用卡。无法操作时请到官方用量页核对。</span><button class="small" id="open-usage"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7m0-7-11 11M10 3H3v18h18v-7"/></svg>打开官方用量页</button></footer>
     <div class="privacy"><span class="status-dot"></span><span id="status">查询快照仅保存在本机</span></div>
     </div>
     <section id="accounts-panel" hidden aria-labelledby="accounts-heading">

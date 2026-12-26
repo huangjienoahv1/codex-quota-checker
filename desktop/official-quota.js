@@ -41,9 +41,10 @@ function normalizeLimits(data, account) {
       return result;
     }
     result.credits = { available_count: summary.availableCount, credits: summary.credits.map((card) => ({ id: card.id, status: card.status,
+      reset_type: card.resetType === 'codexRateLimits' ? 'codex_rate_limits' : 'unknown',
       title: typeof card.title === 'string' ? card.title : '重置卡', description: typeof card.description === 'string' ? card.description : null,
       granted_at: timestamp(card.grantedAt) ? new Date(card.grantedAt * SECOND_MS).toISOString() : null,
-      expires_at: timestamp(card.expiresAt) ? new Date(card.expiresAt * SECOND_MS).toISOString() : null })) };
+      expires_at: timestamp(card.expiresAt) ? new Date(card.expiresAt * SECOND_MS).toISOString() : card.expiresAt === null ? null : undefined })) };
   }
   return result;
 }

@@ -31,11 +31,13 @@
       "assets/ccusage-LICENSE.txt",
       "app-server-client.js",
       "official-quota.js",
+      "reset-service.js",
       "ccusage-service.js",
       "history-service.js",
       "project-membership.js",
       "speed-service.js",
       "monitor-service.js",
+      "tray-summary.js",
       "account-store.js",
       "status-service.js",
       "history-tools.js",
@@ -46,7 +48,7 @@
       {
         "from": "../chrome-extension",
         "to": "chrome-extension",
-        "filter": ["pro-quota.mjs", "pro-panel.js"]
+        "filter": ["pro-quota.mjs", "pro-panel.js", "reset-credit.mjs"]
       },
       {
         "from": "../local/codex-quota.js",

@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 // 只暴露固定动作，不把文件、凭据或任意 IPC 能力交给页面。
 contextBridge.exposeInMainWorld('quotaApp', {
   refresh: () => ipcRenderer.invoke('quota:refresh'),
+  resetCredit: (identityKey, creditId, mode) => ipcRenderer.invoke('quota:reset-credit', identityKey, creditId, mode),
   estimatePro: (identityKey, options) => ipcRenderer.invoke('quota:estimate-pro', identityKey, options),
   accounts: () => ipcRenderer.invoke('quota:accounts'),
   accountHistory: (key, before = null) => ipcRenderer.invoke('quota:account-history', key, before),

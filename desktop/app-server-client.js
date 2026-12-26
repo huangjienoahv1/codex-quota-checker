@@ -1,11 +1,12 @@
 'use strict';
 
-/** 官方 stdio JSON-RPC：仅开放账号只读方法，不创建聊天或执行模型请求。 */
+/** 官方 stdio JSON-RPC：常规查询只读，指定卡片兑换使用独立入口。 */
 const { spawn } = require('node:child_process');
 const fs = require('node:fs').promises;
 const path = require('node:path');
 const os = require('node:os');
 const ALLOWED_METHODS = new Set(['initialize', 'account/read', 'account/rateLimits/read', 'account/usage/read']);
+const CONSUME_METHOD = 'account/rateLimitResetCredit/consume';
 const REQUEST_TIMEOUT_MS = 25000;
 const MAX_LINE_BYTES = 4 * 1024 * 1024;
 const activeClients = new Set();
@@ -78,7 +79,8 @@ class AppServerClient {
         if (task) {
           this.pending.delete(message.id); clearTimeout(task.timer);
           // 不把服务端原始错误或日志交给页面，避免凭据和完整响应泄露。
-          if (message.error) task.reject(new Error(`${task.method} 调用失败（RPC ${Number.isInteger(message.error.code) ? message.error.code : '未知'}）。`));
+          if (message.error) task.reject(Object.assign(new Error(`${task.method} 调用失败（RPC ${Number.isInteger(message.error.code) ? message.error.code : '未知'}）。`),
+            { rpcCode: message.error.code }));
           else if (Object.hasOwn(message, 'result')) task.resolve(message.result);
           else task.reject(new Error('官方查询响应缺少结果。'));
         } else if (message.method && Object.hasOwn(message, 'id')) {
@@ -101,6 +103,17 @@ class AppServerClient {
 
   request(method, params) {
     if (!ALLOWED_METHODS.has(method)) return Promise.reject(new Error('不支持的只读查询方法。'));
+    return this.#call(method, params);
+  }
+
+  consumeCredit(creditId, idempotencyKey) {
+    if (typeof creditId !== 'string' || !creditId.trim() || typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+      return Promise.reject(new Error('兑换需要指定重置卡和请求号。'));
+    }
+    return this.#call(CONSUME_METHOD, { creditId, idempotencyKey });
+  }
+
+  #call(method, params) {
     if (this.closed || this.failure) return Promise.reject(this.failure || new Error('官方查询连接已关闭。'));
     const id = ++this.nextId;
     return new Promise((resolve, reject) => {

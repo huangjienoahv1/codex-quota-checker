@@ -12,6 +12,7 @@ const CARD_AVAILABLE = 'available';
 const FULL_RESET_TITLE = 'Full reset (Weekly + 5 hr)';
 const EXTRA_QUOTA_TITLE = '模型专属额度';
 let loading = false;
+let resetting = false;
 let result = null;
 let countdowns = [];
 let paceWindows = [];
@@ -154,8 +155,59 @@ function renderFeatureLimits(data) {
   }
 }
 
+function resetStatus(message, success = false) {
+  const node = element('reset-status');
+  node.textContent = message;
+  node.hidden = !message;
+  node.classList.toggle('success', success);
+}
+
+async function resetCredit(identity, cardId, mode) {
+  if (resetting || loading || result?.identityKey !== identity) return;
+  resetting = true;
+  element('cards').querySelectorAll('button').forEach((button) => { button.disabled = true; });
+  element('refresh').disabled = true;
+  resetStatus(mode === 'cancel' ? '正在取消自动用卡…' : '正在核对账号和卡片…');
+  try {
+    const reply = await window.quotaApp.resetCredit(identity, cardId, mode);
+    if (result?.identityKey === identity) result.armedCreditId = reply.armedCreditId;
+    resetStatus(reply.message, reply.success);
+  } catch {
+    resetStatus('未收到用卡结果，请刷新并核对官方用量，勿重复操作。');
+  } finally {
+    resetting = false;
+    element('refresh').disabled = loading;
+    if (!loading && result?.credits && !result.usage_error) { renderCredits(); tick(); }
+  }
+}
+
+function creditActions(card) {
+  const actions = document.createElement('div');
+  actions.className = 'ticket-actions';
+  if (!card.canRedeem) {
+    actions.classList.add('hint');
+    actions.textContent = '仅查看';
+    return actions;
+  }
+  const { identityKey, armedCreditId } = result;
+  const armed = armedCreditId === card.id;
+  const action = (mode, label, style) => {
+    const button = document.createElement('button');
+    button.className = style;
+    button.textContent = label;
+    button.disabled = resetting || Boolean(armedCreditId && !armed);
+    button.addEventListener('click', () => resetCredit(identityKey, card.id, mode));
+    actions.append(button);
+  };
+  if (armed) action('cancel', '已预约 · 取消自动用卡', 'small armed');
+  else action('schedule', '周额度耗尽时使用', 'small');
+  action('manual', '立即使用', '');
+  return actions;
+}
+
 /** 重置卡独立失败时显示真实错误和已知汇总；不把明细失败展示成没有卡片。 */
 function renderCredits() {
+  countdowns = countdowns.filter((item) => !item.row);
   const list = element('cards');
   list.replaceChildren();
   if (result.credits_error || !result.credits) {
@@ -190,6 +242,11 @@ function renderCredits() {
     row.querySelector('.expiry').textContent = Number.isFinite(card.expiresMs) ? `${dateText(card.expiresMs)} 到期` : '到期时间未知';
     const countdown = row.querySelector('.ticket-countdown');
     countdown.textContent = '时间未知';
+    if (card.expires_at === null && card.canRedeem) {
+      row.querySelector('.expiry').textContent = '无到期限制';
+      countdown.hidden = true;
+    }
+    row.append(creditActions(card));
     if (Number.isFinite(card.expiresMs)) countdowns.push({ element: countdown, time: card.expiresMs, row });
     list.append(row);
   });
@@ -206,6 +263,7 @@ function tick() {
       const soon = remaining > 0 && remaining <= EXPIRING_SOON_MS;
       item.row.classList.toggle('soon', soon);
       item.row.classList.toggle('expired', remaining <= 0);
+      if (remaining <= 0) item.row.querySelectorAll('button:not(.armed)').forEach((button) => { button.disabled = true; });
       if (soon) item.element.textContent = `即将到期 · ${duration(remaining)}`;
     }
   });
@@ -234,6 +292,8 @@ async function refresh(snapshot = null) {
   window.dispatchEvent(new CustomEvent('quota-activity', { detail: null }));
   try {
     result = snapshot || await window.quotaApp.refresh();
+    if (result.resetNotice) resetStatus(result.resetNotice);
+    else if (!resetting) resetStatus('');
     window.dispatchEvent(new CustomEvent('quota-activity', { detail: result }));
     if (result.usage_error) throw new Error(result.usage_error);
     const data = result.usage;
@@ -271,7 +331,7 @@ async function refresh(snapshot = null) {
     element('status').textContent = '请处理上方提示后重新刷新';
   } finally {
     loading = false;
-    element('refresh').disabled = false;
+    element('refresh').disabled = resetting;
     element('refresh').querySelector('span').textContent = '刷新额度';
   }
 }

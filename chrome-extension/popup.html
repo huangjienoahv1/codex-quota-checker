@@ -119,6 +119,27 @@
     .card-empty { color: #9aa0a6; }
     .card-expiry { color: #9aa0a6; white-space: nowrap; }
     .card-expiry.soon { color: #f28b82; }
+    .use-card, #reset-dialog button {
+      margin-top: 6px; padding: 5px 10px; border: 1px solid #5f6368; border-radius: 6px;
+      background: #35373b; color: #e8eaed; font: inherit; cursor: pointer;
+    }
+    .use-card, #reset-dialog .confirm { color: #a8c7fa; border-color: #669df6; }
+    .use-card:disabled { opacity: .5; cursor: not-allowed; }
+    #reset-dialog { background: #25272b; color: #e8eaed; padding: 16px; width: 278px; border: 1px solid #5f6368; border-radius: 10px; }
+    #reset-dialog::backdrop { background: #0009; }
+    #reset-detail { white-space: pre-line; line-height: 1.6; overflow-wrap: anywhere; }
+    #reset-dialog form { display: flex; gap: 8px; justify-content: flex-end; }
+    #reset-result { color: #fdd663; line-height: 1.6; }
+    #reset-result.success { color: #81c995; }
+    .use-card + .use-card { margin-left: 8px; }
+    #plan-fields { border-block: 1px solid #494d51; padding: 8px 0; color-scheme: dark; }
+    #plan-fields label { display: block; margin: 6px 0; }
+    #plan-fields select, #plan-fields input[type=datetime-local] { width: 100%; box-sizing: border-box; margin-top: 4px; padding: 5px; }
+    #plan-fields small, #plans { color: #bdc1c6; line-height: 1.6; }
+    #plan-error { color: #f28b82; }
+    #plans article { padding: 8px 0; border-top: 1px solid #35373b; white-space: pre-line; overflow-wrap: anywhere; }
+    #plans strong { color: #81c995; }
+    #plans button { float: right; margin: 0 0 4px 6px; }
     .card-body {
       color: #9aa0a6;
       font-size: 11px;
@@ -157,6 +178,20 @@
   </details>
 
   <div id="status" class="status">查询中…</div>
+  <div id="reset-result" role="status" hidden></div>
+  <dialog id="reset-dialog" aria-labelledby="reset-heading">
+    <strong id="reset-heading">确认使用这张重置卡？</strong>
+    <p id="reset-detail"></p>
+    <div id="plan-fields" hidden>
+      <label><input id="plan-weekly" type="checkbox"> 周额度耗尽时使用</label>
+      <label>指定时间（本机时间）<input id="plan-time" type="datetime-local"></label>
+      <label>到期前使用<select id="plan-lead"><option value="">关闭</option></select></label>
+      <small>任一条件满足即尝试一次，不再弹窗。额度完全未使用时跳过。同时触发只选最早到期的一张。浏览器关闭或休眠后会延迟补查。新预约替换本卡原预约。</small>
+      <div id="plan-error" role="alert"></div>
+    </div>
+    <p>兑换成功后无法撤销，不会购买额外额度。</p>
+    <form method="dialog"><button value="cancel" autofocus>取消</button><button value="use" class="confirm">确认使用</button></form>
+  </dialog>
 
   <div id="content" hidden>
     <div class="headline">
@@ -209,10 +244,12 @@
 
     <div class="credits" id="credits" hidden>
       <div id="credits-title"></div>
+      <div class="card-body">展开卡片可立即使用或预约自动用卡。预约独立于角标刷新，每分钟检查一次。</div>
       <ul id="cards"></ul>
       <div class="purchase" id="purchase" hidden></div>
     </div>
 
+    <section id="plans" class="credits" hidden aria-label="用卡预约与记录"></section>
     <div class="footer">
       <a href="https://chatgpt.com/codex/cloud/settings/analytics#usage" target="_blank" rel="noreferrer">打开官方用量页 ↗</a>
     </div>

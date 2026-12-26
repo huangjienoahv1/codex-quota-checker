@@ -8,15 +8,19 @@
  */
 import {
   ACCOUNT_SELECTION_REQUIRED, CACHE_KEY, CACHE_MAX_AGE_MS, SELECTION_KEY, QUERY_STATUS_KEY,
-  QUERY_MESSAGE, UPDATE_MESSAGE, SETTINGS_KEY, SETTINGS_MESSAGE, PRO_MESSAGE,
+  QUERY_MESSAGE, UPDATE_MESSAGE, SETTINGS_KEY, SETTINGS_MESSAGE, PRO_MESSAGE, RESET_MESSAGE,
   REFRESH_INTERVALS, normalizeRefreshSettings,
   fetchAccount, fetchSessionToken, fetchUsage,
-  fetchCredits, fetchFeatureLimits, applyBadge, validateUsage, validateCredits,
+  fetchCredits, consumeCredit, fetchFeatureLimits, applyBadge, validateUsage, validateCredits,
 } from './core.js';
 import { estimateProUsage } from './pro-quota.mjs';
+import { selectedCredit, redeemSelected } from './reset-credit.mjs';
+import { PLAN_ALARM, PLAN_KEY, checkPlans, syncPlanAlarm, makePlan, savePlan, cancelPlan,
+  claim, recordResult } from './reset-plans.mjs';
 
 const ALARM_NAME = 'badge-refresh';
 let inFlight = null;
+let resetTask = null;
 let currentSnapshot = null;
 let estimatingPro = false;
 let alarmTask = Promise.resolve();
@@ -157,6 +161,10 @@ async function refreshBadgeAndCache(selectedId) {
 
 /** 合并重复刷新；显式切换账户等待旧查询结束后再执行，避免写入竞争。 */
 async function queryQuota(selectedId) {
+  if (resetTask) {
+    await Promise.allSettled([resetTask]);
+    return queryQuota(selectedId);
+  }
   if (inFlight) {
     if (!selectedId) return inFlight;
     await inFlight;
@@ -209,35 +217,141 @@ function refreshFromEvent() {
   }).catch((err) => console.error('后台刷新失败：', err.message));
 }
 
-chrome.runtime.onInstalled.addListener(refreshFromEvent);
-chrome.runtime.onStartup.addListener(refreshFromEvent);
+function runPlans() {
+  if (resetTask) return;
+  resetTask = Promise.resolve(inFlight).then(() => checkPlans(checkScope, resetCurrentCredit))
+    .catch((error) => console.warn('预约复查失败：', error.message))
+    .finally(() => { resetTask = null; });
+}
+
+function resume() {
+  runPlans();
+  refreshFromEvent();
+}
+
+chrome.runtime.onInstalled.addListener(resume);
+chrome.runtime.onStartup.addListener(resume);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === ALARM_NAME) refreshFromEvent();
+  if (alarm.name === PLAN_ALARM) runPlans();
 });
+
+async function checkScope(userId, accountId) {
+  const session = await fetchSessionToken();
+  const selected = (await chrome.storage.local.get(SELECTION_KEY))[SELECTION_KEY];
+  if (!userId || !accountId || (session.user?.id || session.user?.email) !== userId ||
+      selected?.userId !== userId || selected.accountId !== accountId) {
+    throw new Error('当前登录用户或所选账户已改变，请刷新后重试。');
+  }
+  return session;
+}
 
 /** 历史只在弹窗明确请求后读取，不随闹钟执行，不写入额度缓存。 */
 async function estimateCurrentPro({ userId, accountId, options }) {
-  async function checkScope() {
-    const session = await fetchSessionToken();
-    const selected = (await chrome.storage.local.get(SELECTION_KEY))[SELECTION_KEY];
-    if (!userId || !accountId || (session.user?.id || session.user?.email) !== userId ||
-        selected?.userId !== userId || selected.accountId !== accountId) {
-      throw new Error('当前登录用户或所选账户已改变，请刷新后重试。');
-    }
-    return session;
-  }
   if (estimatingPro) throw new Error('正在统计 Pro 次数，请稍后重试。');
   estimatingPro = true;
   try {
-    const session = await checkScope();
+    const session = await checkScope(userId, accountId);
     const summary = await estimateProUsage({ token: session.accessToken, accountId, userId: session.user.id, web: true }, options);
-    await checkScope();
+    await checkScope(userId, accountId);
     return summary;
   } finally { estimatingPro = false; }
 }
 
+async function checkedSnapshot({ userId, accountId, creditId, creditsSavedAt }) {
+  const saved = (await chrome.storage.local.get(CACHE_KEY))[CACHE_KEY];
+  if (!saved || saved.userId !== userId || saved.accountId !== accountId || saved.cached ||
+      saved.lastError || !Number.isFinite(creditsSavedAt) || saved.creditsSavedAt !== creditsSavedAt ||
+      Date.now() - creditsSavedAt > CACHE_MAX_AGE_MS) throw new Error('重置卡信息有变，请刷新后重新选择。');
+  return selectedCredit(saved.credits, creditId);
+}
+
+function pendingKey(accountId, creditId) {
+  return 'resetPending:' + JSON.stringify([accountId, creditId]);
+}
+
+async function schedule(message) {
+  const { userId, accountId, creditId } = message;
+  const card = await checkedSnapshot(message);
+  const session = await checkScope(userId, accountId);
+  const live = selectedCredit(await fetchCredits(session.accessToken, accountId), creditId);
+  if (live.expires_at !== card.expires_at) throw new Error('卡片到期时间有变，请刷新后重新设置。');
+  const key = pendingKey(accountId, creditId);
+  if ((await chrome.storage.local.get(key))[key]) throw new Error('上次用卡结果未确认，请先核对官方用量。');
+  await savePlan(makePlan(message, live, message.rules));
+}
+
+/** 用户关闭弹窗后仍由后台负责刷新，不把兑换前的快照重新当作实时数据。 */
+async function resetCurrentCredit(scope, reason = null) {
+  const plan = reason ? scope : null;
+  const { userId, accountId, creditId } = scope;
+  if (!plan) await checkedSnapshot(scope);
+  let session = await checkScope(userId, accountId);
+  await fetchAccount(session.accessToken, accountId);
+  const live = await fetchCredits(session.accessToken, accountId);
+  const card = selectedCredit(live, creditId);
+  if (plan && (card.expires_at === null ? null : Date.parse(card.expires_at)) !== plan.expiresAt) {
+    throw new Error('卡片到期时间有变，请重新设置。');
+  }
+  const key = pendingKey(accountId, creditId);
+  const requestId = (await chrome.storage.local.get(key))[key];
+  if (plan && requestId != null) throw new Error('上次用卡结果未确认，请核对官方用量。');
+  const outcome = await redeemSelected({
+    requestId,
+    save: (id) => chrome.storage.local.set({ [key]: id }),
+    clear: () => chrome.storage.local.remove(key),
+    check: async () => {
+      const usage = plan ? await fetchUsage(session.accessToken, accountId) : null;
+      session = await checkScope(userId, accountId);
+      selectedCredit(live, creditId);
+      await chrome.storage.local.remove(CACHE_KEY);
+      currentSnapshot = null;
+      await claim(scope, plan, usage);
+    },
+    send: (id) => consumeCredit(session.accessToken, accountId, creditId, id),
+  });
+  await recordResult(scope, (reason || '手动用卡') + ' · ' + outcome.message, plan?.revision).catch((error) => {
+    outcome.message += ' 执行记录保存失败。';
+    console.warn('用卡记录保存失败：', error.message);
+  });
+  try {
+    const fresh = await refreshBadgeAndCache();
+    if (!fresh.ok || fresh.snapshot.creditsError || fresh.snapshot.userId !== userId || fresh.snapshot.accountId !== accountId) {
+      outcome.message += ' 未能确认原账户的最新额度或卡片，请手动刷新。';
+    }
+  } catch (error) {
+    outcome.message += ' 刷新失败，请手动核对。';
+    console.warn('用卡后刷新失败：', error.message);
+  }
+  return outcome;
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id || !message) return false;
+  if (message.type === PLAN_KEY) {
+    if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+    let action;
+    if (message.action === 'cancel') action = cancelPlan(message);
+    else if (message.action === 'save' && !resetTask && !inFlight) {
+      action = resetTask = schedule(message).finally(() => { resetTask = null; });
+    } else {
+      sendResponse({ message: '后台正在处理请求，请稍后再试。' });
+      return false;
+    }
+    action.then(() => sendResponse({ success: true, message: message.action === 'save' ? '预约已保存。' : '预约已取消。' }),
+      (error) => sendResponse({ message: error.message }));
+    return true;
+  }
+  if (message.type === RESET_MESSAGE) {
+    if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
+    if (inFlight || resetTask) {
+      sendResponse({ message: '正在刷新或使用重置卡，请稍后再试。' });
+      return false;
+    }
+    resetTask = resetCurrentCredit(message).finally(() => { resetTask = null; });
+    resetTask.then(sendResponse, (error) => sendResponse({ message: error.message }));
+    return true;
+  }
   if (message.type === PRO_MESSAGE) {
     if (sender.url !== chrome.runtime.getURL('popup.html')) return false;
     estimateCurrentPro(message).then((data) => sendResponse({ ok: true, data }))
@@ -274,3 +388,4 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 });
 
 ensureAlarm().catch((err) => console.error('定时刷新初始化失败：', err.message));
+syncPlanAlarm().catch((err) => console.error('预约闹钟初始化失败：', err.message));

@@ -175,4 +175,4 @@ class ResetRecheck {
   }
 }
 
-module.exports = { MonitorService, DEFAULT_SETTINGS, ResetRecheck };
+module.exports = { MonitorService, DEFAULT_SETTINGS, ResetRecheck, WEEK_SECONDS };

@@ -16,7 +16,9 @@ const { HistoryService } = require('./history-service');
 const { ProjectMembershipService } = require('./project-membership');
 const { createSpeedScanner } = require('./speed-service');
 const { MonitorService, ResetRecheck } = require('./monitor-service');
+const { traySummary } = require('./tray-summary');
 const { AccountStore } = require('./account-store');
+const { ResetService } = require('./reset-service');
 const { createStatusReader, STATUS_URL } = require('./status-service');
 const readStatus = createStatusReader((url, options) => net.fetch(url, options));
 const scanSpeed = createSpeedScanner();
@@ -28,6 +30,8 @@ let mainWindow = null;
 let pendingQuery = null;
 let estimatingPro = false;
 let currentQuotaIdentity = null;
+let currentQuota = null;
+let resets = null;
 let history = null;
 let monitor = null;
 let monitorLoadError = null;
@@ -35,11 +39,13 @@ let accounts = null;
 let accountRecordError = null;
 let lastQueryFailed = false;
 let tray = null;
+let trayTimer = null;
 let refreshTimer = null;
 let reminderTimer = null;
 let quitting = false;
 let generation = 0;
 const MINUTE_MS = 60000;
+const MAX_TRAY_DELAY_MS = 24 * 60 * MINUTE_MS;
 const REMINDER_INTERVAL_MS = 60 * MINUTE_MS;
 const NOTIFICATION_TIMEOUT_MS = 10000;
 const MAX_EXPORT_CHARS = 20 * 1024 * 1024;
@@ -209,6 +215,16 @@ function refreshQuota(options = {}) {
     const requestedGeneration = generation;
     pendingQuery = queryQuota(options)
       .then(async (data) => {
+        if (options.periodic && requestedGeneration === generation) {
+          const automatic = await resets.onTimer(data);
+          if (automatic) {
+            if (automatic.refresh) {
+              try { data = await queryQuota(); }
+              catch (error) { data = { usage_error: error.message }; }
+            }
+            data.resetNotice = '自动用卡 · ' + automatic.message;
+          }
+        }
         const result = { ...data, fetchedAt: Date.now() };
         accountRecordError = null;
         try { accounts.record(result); }
@@ -221,17 +237,14 @@ function refreshQuota(options = {}) {
           catch (error) { result.monitor_error = '通知或监控检查点保存失败：' + error.message; }
           recheck.schedule(result, monitor.settings);
         }
-        if (tray) {
-          const windows = result.usage?.rate_limit;
-          const values = [windows?.primary_window, windows?.secondary_window].filter((win) => Number.isFinite(win?.used_percent)).map((win) => Math.max(0, Math.min(100, 100 - win.used_percent)));
-          tray.setToolTip(result.usage_error ? 'Codex 额度查询失败' : values.length ? 'Codex 剩余额度 ' + Math.min(...values).toFixed(0) + '%' : 'Codex 未提供百分比窗口');
-        }
         return result;
       })
       .catch((error) => ({ usage_error: error.message }))
       .then((result) => {
         lastQueryFailed = Boolean(result.usage_error);
         currentQuotaIdentity = lastQueryFailed ? null : result.identityKey;
+        currentQuota = resets.describe(result);
+        updateTray();
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update', result);
         return result;
       })
@@ -256,6 +269,23 @@ async function checkBackupReminder() {
   }
 }
 
+function updateTray() {
+  clearTimeout(trayTimer);
+  if (!tray || quitting) return;
+  const { lines, nextChange } = traySummary(currentQuota, quotaCore.quotaWindowLabel);
+  tray.setToolTip(lines.join('\n'));
+  tray.setContextMenu(Menu.buildFromTemplate([
+    ...lines.map((label) => ({ label, enabled: false })),
+    { type: 'separator' },
+    { label: '打开额度查询', click: showWindow },
+    { label: '刷新额度', click: () => { void refreshQuota(); } },
+    { type: 'separator' }, { label: '退出', click: () => { quitting = true; app.quit(); } },
+  ]));
+  if (Number.isFinite(nextChange)) {
+    trayTimer = setTimeout(updateTray, Math.min(MAX_TRAY_DELAY_MS, Math.max(0, nextChange - Date.now())));
+  }
+}
+
 function configureMonitor() {
   generation++;
   recheck.cancel();
@@ -263,17 +293,16 @@ function configureMonitor() {
   const settings = monitor.settings;
   if (settings.tray && !tray) {
     tray = new Tray(path.join(__dirname, 'assets', 'icon.png'));
-    tray.setToolTip('Codex 额度查询');
-    tray.setContextMenu(Menu.buildFromTemplate([
-      { label: '打开额度查询', click: showWindow },
-      { label: '刷新额度', click: () => { void refreshQuota(); } },
-      { type: 'separator' }, { label: '退出', click: () => { quitting = true; app.quit(); } },
-    ]));
+    updateTray();
     tray.on('double-click', showWindow);
-  } else if (!settings.tray && tray) { tray.destroy(); tray = null; showWindow(); }
+  } else if (!settings.tray && tray) { clearTimeout(trayTimer); tray.destroy(); tray = null; showWindow(); }
   if (settings.autoRefresh) {
-    refreshTimer = setInterval(() => { void refreshQuota(); }, settings.intervalMinutes * MINUTE_MS);
+    refreshTimer = setInterval(() => { void refreshQuota({ periodic: true }); }, settings.intervalMinutes * MINUTE_MS);
     void refreshQuota();
+  } else if (resets.armed) {
+    resets.cancel();
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update',
+      { ...currentQuota, armedCreditId: null, resetNotice: '定时查询已关闭，自动用卡已取消。' });
   }
   if (settings.backupReminder) {
     reminderTimer = setInterval(() => { void checkBackupReminder(); }, REMINDER_INTERVAL_MS);
@@ -320,6 +349,38 @@ if (!app.requestSingleInstanceLock()) {
       });
     });
     try { await monitor.load(); } catch (error) { monitorLoadError = error.message; }
+    resets = new ResetService({
+      core: quotaCore, directory: app.getPath('userData'), enabled: () => monitor.settings.autoRefresh && !quitting,
+      confirm: async (detail, schedule) => {
+        const owner = mainWindow;
+        const answer = await dialog.showMessageBox(owner, {
+          type: 'warning', title: '确认使用重置卡', defaultId: 0, cancelId: 0,
+          buttons: ['取消', schedule ? '开启一次自动用卡' : '确认使用这张卡'],
+          message: schedule ? '周额度耗尽时自动使用这张卡？' : '立即使用这张重置卡？',
+          detail: detail + '\n\n' + (schedule
+            ? '仅本次运行有效。定时查询发现周额度用完时会尝试一次，不再弹窗。关闭定时查询或退出即取消。\n'
+            : '') + '兑换成功后无法撤销，不会购买额外额度。',
+        });
+        return answer.response === 1 && owner === mainWindow && !owner.isDestroyed() && !quitting;
+      },
+    });
+    ipcMain.handle('quota:reset-credit', async (event, identityKey, creditId, mode) => {
+      checkSender(event);
+      try {
+        const outcome = await resets.action(currentQuota, identityKey, creditId, mode);
+        if (outcome.refresh) {
+          // 已在途的查询可能采集于用卡之前，等其结束后另取一次。
+          await pendingQuery;
+          const fresh = await refreshQuota();
+          if (fresh.usage_error || fresh.credits_error || fresh.identityKey !== identityKey) {
+            outcome.message += ' 原账号的最新额度或卡片未能确认，请刷新核对。';
+          }
+        }
+        return { ...outcome, armedCreditId: resets.armed?.creditId ?? null };
+      } catch (error) {
+        return { message: error.message, armedCreditId: resets.armed?.creditId ?? null };
+      }
+    });
     ipcMain.handle('quota:settings', (event) => { checkSender(event); return { settings: monitor.settings, error: monitorLoadError }; });
     ipcMain.handle('quota:save-settings', async (event, settings) => {
       checkSender(event);
@@ -362,5 +423,5 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
   });
   app.on('window-all-closed', () => { if (!tray) app.quit(); });
-  app.on('before-quit', () => { quitting = true; recheck.cancel(); closeAppServers(); clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); accounts?.close(); });
+  app.on('before-quit', () => { quitting = true; recheck.cancel(); closeAppServers(); clearTimeout(trayTimer); clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); accounts?.close(); });
 }

@@ -17,6 +17,7 @@ import {
   CACHE_MAX_AGE_MS,
   QUERY_MESSAGE,
   PRO_MESSAGE,
+  RESET_MESSAGE,
   UPDATE_MESSAGE,
   SETTINGS_KEY, SETTINGS_MESSAGE, REFRESH_INTERVALS, normalizeRefreshSettings,
   PLAN_TYPE_NAMES,
@@ -24,10 +25,15 @@ import {
   formatDuration,
   formatUnix,
 } from './core.js';
+import { usableCredit, resetDetails, UNKNOWN_RESULT } from './reset-credit.mjs';
+import { PLAN_KEY, LEADS, makePlan, describePlan, readPlans } from './reset-plans.mjs';
 
 /** 官方用量页地址：弹窗底部链接与重置卡购买入口共用 */
 const OFFICIAL_USAGE_URL = 'https://chatgpt.com/codex/cloud/settings/analytics#usage';
 let loading = false;
+let resetting = false;
+const resetDialog = document.getElementById('reset-dialog');
+const resetResult = document.getElementById('reset-result');
 let requestedAccountId = null;
 const proPanel = window.createProPanel((scope, options) => {
   const [userId, accountId] = JSON.parse(scope);
@@ -79,12 +85,108 @@ function renderWindow(prefix, win) {
   }
 }
 
+const weekly = document.getElementById('plan-weekly');
+const scheduledTime = document.getElementById('plan-time');
+const lead = document.getElementById('plan-lead');
+const planError = document.getElementById('plan-error');
+for (const minutes of LEADS) lead.add(new Option(minutes < 60 ? minutes + ' 分钟' : minutes / 60 + ' 小时', minutes));
+let planScope = null;
+let currentPlans = [];
+
+function renderPlans(rows) {
+  if (!planScope) return;
+  const section = document.getElementById('plans');
+  currentPlans = rows.filter((row) => row.accountId === planScope.accountId && row.userId === planScope.userId);
+  section.hidden = !currentPlans.length;
+  section.replaceChildren('用卡预约与记录 · 仅当前账户');
+  for (const row of currentPlans) {
+    const item = document.createElement('article');
+    if (row.active) {
+      const cancel = document.createElement('button');
+      cancel.className = 'use-card';
+      cancel.textContent = '取消预约';
+      cancel.onclick = async () => {
+        cancel.disabled = true;
+        try {
+          const reply = await chrome.runtime.sendMessage({ type: PLAN_KEY, action: 'cancel',
+            accountId: row.accountId, userId: row.userId, creditId: row.creditId, revision: row.revision });
+          if (!reply?.success) throw new Error(reply?.message || '未收到取消结果。');
+        } catch (error) {
+          cancel.disabled = false;
+          item.append('\n' + error.message);
+        }
+      };
+      item.append(cancel);
+    }
+    const title = document.createElement(row.active ? 'strong' : 'b');
+    title.textContent = row.title + (row.expiresAt ? ' · ' + formatUnix(row.expiresAt) + ' 到期' : '');
+    item.append(title, '\n' + describePlan(row) + '\n' + formatUnix(row.updated) + ' · ' + row.message);
+    section.append(item);
+  }
+}
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[PLAN_KEY]) renderPlans(changes[PLAN_KEY].newValue || []);
+});
+
+async function requestReset(snapshot, card, schedule = false) {
+  if (loading || resetting || resetDialog.open || !usableCredit(card)) return;
+  const { userId, accountId, accounts, usage, creditsSavedAt } = snapshot;
+  const account = accounts.find((item) => item.account_id === accountId);
+  const label = [usage.email, account?.name, accountId].filter(Boolean).join(' · ');
+  document.getElementById('reset-detail').textContent = resetDetails(label, card, usage, quotaWindowLabel);
+  document.getElementById('plan-fields').hidden = !schedule;
+  document.getElementById('reset-heading').textContent = schedule ? '预约自动使用这张卡' : '确认使用这张重置卡？';
+  resetDialog.querySelector('.confirm').textContent = schedule ? '确认预约' : '确认使用';
+  const existing = currentPlans.find((row) => row.creditId === card.id && row.active);
+  weekly.checked = Boolean(existing?.weekly);
+  scheduledTime.value = existing?.at ? new Date(existing.at - new Date(existing.at).getTimezoneOffset() * 60000).toISOString().slice(0, 16) : '';
+  lead.disabled = card.expires_at === null;
+  lead.value = existing?.lead || '';
+  planError.textContent = '';
+  let rules;
+  resetDialog.querySelector('form').onsubmit = (event) => {
+    if (!schedule || event.submitter?.value !== 'use') return;
+    rules = { weekly: weekly.checked, at: scheduledTime.value ? Date.parse(scheduledTime.value) : null,
+      lead: Number(lead.value) || null };
+    try { makePlan(snapshot, card, rules); }
+    catch (error) { event.preventDefault(); planError.textContent = error.message; }
+  };
+  resetDialog.returnValue = 'cancel';
+  const closed = new Promise((resolve) => resetDialog.addEventListener('close', resolve, { once: true }));
+  resetDialog.showModal();
+  await closed;
+  if (resetDialog.returnValue !== 'use') return;
+  resetting = true;
+  const refresh = document.getElementById('refresh');
+  const select = document.getElementById('account');
+  refresh.disabled = select.disabled = true;
+  document.querySelectorAll('#cards .use-card').forEach((button) => { button.disabled = true; });
+  resetResult.hidden = false;
+  resetResult.className = '';
+  resetResult.textContent = '正在核对账号和卡片，请勿重复操作…';
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: schedule ? PLAN_KEY : RESET_MESSAGE, action: 'save', rules, userId, accountId,
+      creditId: card.id, creditsSavedAt });
+    resetResult.textContent = reply?.message || UNKNOWN_RESULT;
+    resetResult.classList.toggle('success', Boolean(reply?.success));
+  } catch {
+    resetResult.textContent = schedule ? '预约结果未确认，请重新打开插件核对。' : UNKNOWN_RESULT;
+  } finally {
+    resetting = false;
+    refresh.disabled = select.disabled = false;
+    updateCountdowns();
+    resetResult.scrollIntoView({ block: 'nearest' });
+  }
+}
+
 /**
  * 渲染重置卡明细列表（点击卡片展开发放时间与说明）。
  * creditsData 为空且无错误 = 秒开缓存中没有明细：隐藏该区域，等刷新补全；
  * creditsData 为空且有错误 = 本次刷新失败：显示失败原因，不静默跳过。
  */
-function renderCredits(usage, creditsData, creditsError) {
+function renderCredits(snapshot) {
+  const { usage, credits: creditsData, creditsError } = snapshot;
   const sectionEl = document.getElementById('credits');
   const titleEl = document.getElementById('credits-title');
   const listEl = document.getElementById('cards');
@@ -100,7 +202,7 @@ function renderCredits(usage, creditsData, creditsError) {
       sectionEl.hidden = true;
       return;
     }
-    const reason = creditsError.message || '未知原因';
+    const reason = creditsError;
     const fallbackCount =
       usage && usage.rate_limit_reset_credits && Number.isFinite(usage.rate_limit_reset_credits.available_count)
         ? usage.rate_limit_reset_credits.available_count
@@ -130,12 +232,13 @@ function renderCredits(usage, creditsData, creditsError) {
         (Number.isNaN(b.expireMs) ? Infinity : b.expireMs)
     );
 
-  titleEl.textContent = `重置卡：可用 ${available.length} 张`;
+  const total = Number.isSafeInteger(creditsData.available_count) ? creditsData.available_count : available.length;
+  titleEl.textContent = `重置卡：可用 ${total} 张` + (total > available.length ? `，已列出 ${available.length} 张` : '');
 
   if (available.length === 0) {
     const emptyItem = document.createElement('li');
     emptyItem.className = 'card-empty';
-    emptyItem.textContent = '当前没有可用重置卡';
+    emptyItem.textContent = total ? '接口未提供可操作的卡片明细' : '当前没有可用重置卡';
     listEl.appendChild(emptyItem);
     sectionEl.hidden = false;
     return;
@@ -168,9 +271,22 @@ function renderCredits(usage, creditsData, creditsError) {
 
     details.appendChild(summary);
     details.appendChild(body);
+    let button = null, schedule = null;
+    if (!snapshot.cached && !snapshot.lastError && !snapshot.cacheError && total > 0 && usableCredit(card)) {
+      button = document.createElement('button');
+      button.className = 'use-card';
+      button.textContent = '立即使用';
+      button.addEventListener('click', () => requestReset(snapshot, card));
+      details.appendChild(button);
+      schedule = document.createElement('button');
+      schedule.className = 'use-card';
+      schedule.textContent = '预约自动用卡';
+      schedule.onclick = () => requestReset(snapshot, card, true);
+      details.append(schedule);
+    }
     item.appendChild(details);
     listEl.appendChild(item);
-    viewState.cards.push({ el: expirySpan, expiresAtMs: card.expireMs });
+    viewState.cards.push({ el: expirySpan, expiresAtMs: card.expireMs, permanent: card.expires_at === null, button, schedule });
   }
 
   // 官方允许购买"立即重置"时给出入口
@@ -237,8 +353,10 @@ function updateCountdowns() {
     feature.el.textContent = ms > 0 ? `${formatUnix(feature.time)} 重置（${formatDuration(ms)}后）` : '已到重置时间，点击刷新确认';
   }
   for (const card of viewState.cards) {
+    if (card.button) card.schedule.disabled = card.button.disabled = loading || resetting || Date.now() - viewState.savedAt > CACHE_MAX_AGE_MS ||
+      card.expiresAtMs <= Date.now();
     if (Number.isNaN(card.expiresAtMs)) {
-      card.el.textContent = '到期时间未知';
+      card.el.textContent = card.permanent ? '无到期限制' : '到期时间未知';
       card.el.classList.remove('soon');
       continue;
     }
@@ -254,8 +372,11 @@ function updateCountdowns() {
  * 使用后台采集时刻显示更新时间；缓存的相对倒计时以该时刻为基准。
  */
 function renderQuota(snapshot) {
+  planScope = snapshot;
+  renderPlans([]);
+  readPlans().then((rows) => { if (planScope === snapshot) renderPlans(rows); })
+    .catch((error) => { resetResult.hidden = false; resetResult.textContent = '预约读取失败：' + error.message; });
   const { usage: data, credits: creditsData, cached, savedAt } = snapshot;
-  const creditsError = snapshot.creditsError ? { message: snapshot.creditsError } : null;
   viewState = { windows: {}, cards: [], features: [], savedAt };
   const rl = data.rate_limit || {};
 
@@ -317,7 +438,7 @@ function renderQuota(snapshot) {
   }
 
   renderFeatureLimits(snapshot);
-  renderCredits(data, creditsData, creditsError);
+  renderCredits(snapshot);
   if (snapshot.creditsPending) {
     document.getElementById('credits').hidden = false;
     document.getElementById('credits-title').textContent = '重置卡：查询中…';
@@ -367,11 +488,12 @@ function renderAccounts(accounts, selectedId) {
     select.appendChild(option);
   }
   document.getElementById('account-row').hidden = accounts.length === 0;
-  select.disabled = loading;
+  select.disabled = loading || resetting;
 }
 
 /** 后台只发布已匹配身份的快照；失配通知先隐藏上一账户的数据。 */
 function receiveSnapshot(snapshot) {
+  if (resetDialog.open) resetDialog.close('cancel');
   // 切换账户可能要等待后台旧查询结束，等待期间不得回显旧账户结果。
   if (loading && requestedAccountId && snapshot.accountId &&
       snapshot.accountId !== requestedAccountId) return;
@@ -399,7 +521,8 @@ function receiveSnapshot(snapshot) {
  * 失败后仅保留后台已确认属于当前账户的缓存，过期登录不保留内容。
  */
 async function load(selectedId) {
-  if (loading) return;
+  if (loading || resetting) return;
+  resetResult.hidden = true;
   loading = true;
   requestedAccountId = selectedId || null;
   const refresh = document.getElementById('refresh');
@@ -432,6 +555,7 @@ async function load(selectedId) {
     requestedAccountId = null;
     refresh.disabled = false;
     select.disabled = false;
+    updateCountdowns();
   }
 }
 

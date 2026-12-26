@@ -65,6 +65,7 @@ export const SELECTION_KEY = 'selectedAccount';
 export const QUERY_STATUS_KEY = 'lastQueryStatus';
 export const QUERY_MESSAGE = 'quota-query';
 export const PRO_MESSAGE = 'quota-estimate-pro';
+export const RESET_MESSAGE = 'quota-reset-credit';
 export const UPDATE_MESSAGE = 'quota-update';
 export const SETTINGS_KEY = 'refreshSettings';
 export const SETTINGS_MESSAGE = 'quota-settings';
@@ -124,10 +125,11 @@ async function requestJson(url, options, endpointLabel) {
     if (res.status === 401) {
       const error = new Error(`${endpointLabel}登录已失效（HTTP 401），请打开 chatgpt.com 重新登录。`);
       error.authExpired = true;
+      error.httpStatus = res.status;
       throw error;
     }
     if (res.status === 403) {
-      throw new Error(`${endpointLabel}无权访问（HTTP 403），请核对账户权限或网络访问限制。`);
+      throw Object.assign(new Error(`${endpointLabel}无权访问（HTTP 403），请核对账户权限或网络访问限制。`), { httpStatus: res.status });
     }
     if (!res.ok) {
       throw new Error(`${endpointLabel}返回 HTTP ${res.status}`);
@@ -189,7 +191,7 @@ export function clampPercent(value) {
  * 拿不到令牌说明登录态不可用，给出明确提示。
  */
 export async function fetchSessionToken() {
-  const data = await requestJson(SESSION_URL, { credentials: 'include' }, '会话接口');
+  const data = await requestJson(SESSION_URL, { credentials: 'include', cache: 'no-store' }, '会话接口');
   if (!data || !data.accessToken) {
     const error = new Error(
       '未获取到网页会话令牌。\n请在浏览器打开 chatgpt.com 确认已登录（能正常聊天），然后点「刷新」。'
@@ -210,7 +212,7 @@ export async function fetchApiJson(token, url, accountId, endpointLabel) {
     // 多账户/团队计划下需要账户请求头定位到当前账户
     headers['chatgpt-account-id'] = accountId;
   }
-  return requestJson(url, { credentials: 'include', headers }, endpointLabel);
+  return requestJson(url, { credentials: 'include', cache: 'no-store', headers }, endpointLabel);
 }
 
 /**
@@ -250,7 +252,28 @@ export async function fetchUsage(token, accountId) {
 
 /** 调用重置卡明细接口（带 Bearer + 账户头） */
 export async function fetchCredits(token, accountId) {
-  return validateCredits(await fetchApiJson(token, CREDITS_URL, accountId, '重置卡接口'));
+  const data = validateCredits(await fetchApiJson(token, CREDITS_URL, accountId, '重置卡接口'));
+  if (data.account_id && data.account_id !== accountId) throw new Error('重置卡账户不匹配，请重新选择。');
+  return data;
+}
+
+/** 只兑换已确认的卡。单次提交，不跟随重定向或自动重试。 */
+export async function consumeCredit(token, accountId, creditId, requestId) {
+  if (!token || !accountId || !creditId || !requestId) throw new Error('缺少用卡身份、卡号或请求号。');
+  const data = await requestJson(CREDITS_URL + '/consume', {
+    method: 'POST', credentials: 'include', redirect: 'error',
+    headers: { Authorization: 'Bearer ' + token, 'chatgpt-account-id': accountId,
+      Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ credit_id: creditId, redeem_request_id: requestId }),
+  }, '重置卡兑换');
+  if (data?.credit?.id && data.credit.id !== creditId) return null;
+  switch (data?.code) {
+    case 'reset': return 'reset';
+    case 'already_redeemed': return 'alreadyRedeemed';
+    case 'no_credit': return 'noCredit';
+    case 'nothing_to_reset': return 'nothingToReset';
+    default: return null;
+  }
 }
 
 /**

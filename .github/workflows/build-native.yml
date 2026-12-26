@@ -9,6 +9,7 @@ on:
       - 'local/codex-quota.js'
       - 'chrome-extension/pro-quota.mjs'
       - 'chrome-extension/pro-panel.js'
+      - 'chrome-extension/reset-credit.mjs'
       - 'scripts/build-exe.js'
       - 'sea-config.json'
       - '.github/workflows/build-native.yml'
