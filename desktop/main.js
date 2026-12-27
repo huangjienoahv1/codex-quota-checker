@@ -1,7 +1,7 @@
 'use strict';
 
 /** 桌面入口：窗口 → 固定 IPC → 共用查询模块；凭据只留在主进程内存。 */
-const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, Notification, net } = require('electron');
+const { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, Notification, net, nativeImage, globalShortcut } = require('electron');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const CORE_PATH = app.isPackaged
@@ -15,8 +15,10 @@ const { readCcusage } = require('./ccusage-service');
 const { HistoryService } = require('./history-service');
 const { ProjectMembershipService } = require('./project-membership');
 const { createSpeedScanner } = require('./speed-service');
-const { MonitorService, ResetRecheck } = require('./monitor-service');
-const { traySummary } = require('./tray-summary');
+const { MonitorService, ResetRecheck, QUICK_KEYS } = require('./monitor-service');
+const { traySummary, trayBitmap, ICON_SIZE } = require('./tray-summary');
+const { TrayPanel } = require('./tray-panel');
+const { QuotaActions, EVENTS, inspectProgram } = require('./quota-actions');
 const { AccountStore } = require('./account-store');
 const { ResetService } = require('./reset-service');
 const { createStatusReader, STATUS_URL } = require('./status-service');
@@ -26,6 +28,8 @@ const fs = require('node:fs').promises;
 const PAGE_PATH = path.join(__dirname, 'ui', 'index.html');
 const PAGE_URL = pathToFileURL(PAGE_PATH).href;
 const USAGE_URL = 'https://chatgpt.com/codex/cloud/settings/analytics#usage';
+const actions = new QuotaActions(quotaCore.readQuotaIdentity);
+let choosingAction = false;
 let mainWindow = null;
 let pendingQuery = null;
 let estimatingPro = false;
@@ -39,7 +43,11 @@ let accounts = null;
 let accountRecordError = null;
 let lastQueryFailed = false;
 let tray = null;
+let quickPanel = null;
 let trayTimer = null;
+let activeShortcut = '';
+let shortcutError = null;
+let actionRevision = 0;
 let refreshTimer = null;
 let reminderTimer = null;
 let quitting = false;
@@ -227,8 +235,13 @@ function refreshQuota(options = {}) {
         }
         const result = { ...data, fetchedAt: Date.now() };
         accountRecordError = null;
-        try { accounts.record(result); }
-        catch (error) {
+        try {
+          const sampleId = accounts.record(result);
+          if (!result.usage_error) {
+            try { result.forecast = accounts.forecast(result.identityKey, sampleId); }
+            catch (error) { result.forecast_error = '额度预测读取失败：' + error.message; }
+          }
+        } catch (error) {
           accountRecordError = '账号记录保存失败：' + error.message;
           result.account_record_error = accountRecordError;
         }
@@ -240,10 +253,17 @@ function refreshQuota(options = {}) {
         return result;
       })
       .catch((error) => ({ usage_error: error.message }))
-      .then((result) => {
+      .then(async (result) => {
         lastQueryFailed = Boolean(result.usage_error);
         currentQuotaIdentity = lastQueryFailed ? null : result.identityKey;
         currentQuota = resets.describe(result);
+        if (result.usage_error || !result.identityKey) {
+          actions.clear('查询失败或无法核实账号，已取消程序联动。');
+        } else if (!quitting && requestedGeneration === generation) {
+          try { await actions.observe(result, monitor.settings); }
+          catch (error) { actions.clear('联动检查异常，已取消程序联动：' + error.message); }
+        }
+        result.actionState = actions.state();
         updateTray();
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update', result);
         return result;
@@ -254,9 +274,41 @@ function refreshQuota(options = {}) {
 }
 
 function showWindow() {
+  quickPanel?.close();
   if (!mainWindow) createWindow();
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show(); mainWindow.focus();
+}
+
+function showQuota() {
+  showWindow();
+  if (!mainWindow.webContents.isLoadingMainFrame()) mainWindow.webContents.send('quota:show-overview');
+}
+
+function showQuickView() {
+  if (quitting) return;
+  if (!tray) return showQuota();
+  void quickPanel.toggle();
+}
+
+/** 快捷键与定时查询独立。保存的组合键不可用时，保留选择并明确告知用户。 */
+function configureShortcut(key) {
+  shortcutError = null;
+  if (activeShortcut === key) return;
+  if (activeShortcut) globalShortcut.unregister(activeShortcut);
+  activeShortcut = '';
+  if (!key || quitting) return;
+  try {
+    if (globalShortcut.register(key, showQuickView)) activeShortcut = key;
+    else shortcutError = `${key} 注册失败，可能已被占用。请换一个组合键或再次保存重试。`;
+  } catch (error) { shortcutError = `${key} 注册失败：${error.message}`; }
+}
+
+function stopActions() {
+  actionRevision++;
+  actions.clear('已从托盘关闭全部程序联动。');
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:actions-changed', actions.state());
+  updateTray();
 }
 
 async function checkBackupReminder() {
@@ -272,13 +324,21 @@ async function checkBackupReminder() {
 function updateTray() {
   clearTimeout(trayTimer);
   if (!tray || quitting) return;
-  const { lines, nextChange } = traySummary(currentQuota, quotaCore.quotaWindowLabel);
+  const { lines, forecasts = [], nextChange, percent, panel } = traySummary(currentQuota, quotaCore.quotaWindowLabel);
+  quickPanel.update(panel);
+  if (process.platform === 'win32') {
+    tray.setImage(Number.isFinite(percent)
+      ? nativeImage.createFromBitmap(trayBitmap(percent), { width: ICON_SIZE, height: ICON_SIZE })
+      : path.join(__dirname, 'assets', 'icon.png'));
+  }
   tray.setToolTip(lines.join('\n'));
   tray.setContextMenu(Menu.buildFromTemplate([
     ...lines.map((label) => ({ label, enabled: false })),
+    ...(forecasts.length ? [{ type: 'separator' }, ...forecasts.map((label) => ({ label, enabled: false }))] : []),
     { type: 'separator' },
-    { label: '打开额度查询', click: showWindow },
+    { label: '打开额度概览', click: showQuota },
     { label: '刷新额度', click: () => { void refreshQuota(); } },
+    ...(actions.count ? [{ label: `关闭全部程序联动（${actions.count} 项）`, click: stopActions }] : []),
     { type: 'separator' }, { label: '退出', click: () => { quitting = true; app.quit(); } },
   ]));
   if (Number.isFinite(nextChange)) {
@@ -293,21 +353,60 @@ function configureMonitor() {
   const settings = monitor.settings;
   if (settings.tray && !tray) {
     tray = new Tray(path.join(__dirname, 'assets', 'icon.png'));
-    updateTray();
-    tray.on('double-click', showWindow);
-  } else if (!settings.tray && tray) { clearTimeout(trayTimer); tray.destroy(); tray = null; showWindow(); }
+    if (process.platform === 'win32') tray.on('click', (_event, bounds) => quickPanel.click(bounds));
+    tray.on('right-click', () => quickPanel.close());
+    tray.on('double-click', showQuota);
+  } else if (!settings.tray && tray) { quickPanel.close(); clearTimeout(trayTimer); tray.destroy(); tray = null; showWindow(); }
+  updateTray();
+  configureShortcut(settings.quickKey);
   if (settings.autoRefresh) {
     refreshTimer = setInterval(() => { void refreshQuota({ periodic: true }); }, settings.intervalMinutes * MINUTE_MS);
     void refreshQuota();
   } else if (resets.armed) {
     resets.cancel();
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('quota:update',
-      { ...currentQuota, armedCreditId: null, resetNotice: '定时查询已关闭，自动用卡已取消。' });
+      { ...currentQuota, actionState: actions.state(), armedCreditId: null, resetNotice: '定时查询已关闭，自动用卡已取消。' });
   }
   if (settings.backupReminder) {
     reminderTimer = setInterval(() => { void checkBackupReminder(); }, REMINDER_INTERVAL_MS);
     void checkBackupReminder();
   }
+}
+
+/** 仅允许页面选择事件；程序路径必须来自系统对话框并由用户单独确认。 */
+async function configureAction(event, id, remove) {
+  checkSender(event);
+  if (process.platform !== 'win32' || typeof id !== 'string' || !Object.hasOwn(EVENTS, id) ||
+      typeof remove !== 'boolean' || choosingAction) throw new Error('当前不可配置该联动。');
+  if (remove) { actions.remove(id); updateTray(); return actions.state(); }
+  choosingAction = true;
+  try {
+    actions.check(currentQuota, monitor.settings);
+    const identity = currentQuotaIdentity;
+    const revision = generation;
+    const pendingRevision = actionRevision;
+    const owner = mainWindow;
+    const selected = await dialog.showOpenDialog(owner, { title: EVENTS[id] + '时启动程序',
+      properties: ['openFile'], filters: [{ name: 'Windows 应用程序', extensions: ['exe'] }] });
+    if (selected.canceled) return actions.state();
+    const program = inspectProgram(selected.filePaths[0]);
+    const condition = id === 'expiring' ? '重置卡进入到期前 ' + monitor.settings.cardHours + ' 小时' : '任一通用窗口' + EVENTS[id];
+    const answer = await dialog.showMessageBox(owner, {
+      type: 'warning', defaultId: 0, cancelId: 0, buttons: ['取消', '允许本次运行期间启动'],
+      message: condition + '时自动启动此程序？',
+      detail: program.file + '\n\n只选择你信任的程序。当前账号后续查询满足条件时将直接启动，不再询问。' +
+        '不传递参数或账号信息。关闭定时查询、切换账号或退出后授权失效。',
+    });
+    if (answer.response !== 1) return actions.state();
+    checkSender(event);
+    if (pendingRevision !== actionRevision) throw new Error('已从托盘关闭联动，本次选择已取消。');
+    if (quitting || revision !== generation || identity !== currentQuotaIdentity || pendingQuery) {
+      throw new Error('账号或查询状态已变化，请在刷新完成后重新确认。');
+    }
+    actions.enable(id, program, currentQuota, monitor.settings);
+    updateTray();
+    return actions.state();
+  } finally { choosingAction = false; }
 }
 
 if (!app.requestSingleInstanceLock()) {
@@ -381,10 +480,17 @@ if (!app.requestSingleInstanceLock()) {
         return { message: error.message, armedCreditId: resets.armed?.creditId ?? null };
       }
     });
-    ipcMain.handle('quota:settings', (event) => { checkSender(event); return { settings: monitor.settings, error: monitorLoadError }; });
+    ipcMain.handle('quota:action', configureAction);
+    ipcMain.handle('quota:settings', (event) => {
+      checkSender(event);
+      return { settings: monitor.settings, error: monitorLoadError, actionState: actions.state(), quickKeys: QUICK_KEYS, shortcutError };
+    });
     ipcMain.handle('quota:save-settings', async (event, settings) => {
       checkSender(event);
-      const saved = await monitor.update(settings); monitorLoadError = null; configureMonitor(); return saved;
+      const saved = await monitor.update(settings);
+      actions.applySettings(saved);
+      monitorLoadError = null; configureMonitor();
+      return { settings: saved, actionState: actions.state(), shortcutError };
     });
     ipcMain.handle('quota:refresh', (event) => {
       checkSender(event);
@@ -416,6 +522,11 @@ if (!app.requestSingleInstanceLock()) {
       return shell.openExternal(STATUS_URL);
     });
     registerHistory();
+    quickPanel = new TrayPanel({
+      snapshot: () => traySummary(currentQuota, quotaCore.quotaWindowLabel).panel,
+      refresh: () => refreshQuota(), overview: showQuota,
+      report: (message) => mainWindow.webContents.send('quota:monitor-notice', message),
+    });
     createWindow();
     configureMonitor();
   }).catch((error) => {
@@ -423,5 +534,11 @@ if (!app.requestSingleInstanceLock()) {
     app.quit();
   });
   app.on('window-all-closed', () => { if (!tray) app.quit(); });
-  app.on('before-quit', () => { quitting = true; recheck.cancel(); closeAppServers(); clearTimeout(trayTimer); clearInterval(refreshTimer); clearInterval(reminderTimer); history?.stopWatch(); accounts?.close(); });
+  app.on('before-quit', () => {
+    quitting = true;
+    quickPanel?.close();
+    configureShortcut('');
+    recheck.cancel(); closeAppServers(); clearTimeout(trayTimer); clearInterval(refreshTimer); clearInterval(reminderTimer);
+    history?.stopWatch(); accounts?.close();
+  });
 }

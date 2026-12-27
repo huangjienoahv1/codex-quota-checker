@@ -6,6 +6,12 @@ const { DatabaseSync } = require('node:sqlite');
 const SECOND_MS = 1000;
 const MAX_TEXT_LENGTH = 160;
 const PAGE_SIZE = 20;
+const MINUTE_MS = 60 * SECOND_MS;
+const FORECAST_SAMPLES = 3;
+const MIN_SPAN_MS = 10 * MINUTE_MS;
+const MAX_SPAN_MS = 24 * 60 * MINUTE_MS;
+const MIN_DROP = 2;
+const RESET_TOLERANCE_MS = 2 * SECOND_MS;
 const FORMAT_VERSION = 2;
 const STATE = Object.freeze({ OK: 'ok', ERROR: 'error' });
 const AVAILABLE = 'available';
@@ -51,6 +57,33 @@ function usageSnapshot(usage, fetchedAt) {
     collect(extra?.rate_limit, text(extra?.limit_name) || text(extra?.metered_feature) || '模型专属额度');
   }
   return { windows };
+}
+
+/** 只比较连续、同一重置周期的真实样本。额度回升（包括用卡）后重新积累。 */
+function forecastWindow(items, name) {
+  const current = items[0];
+  const find = (row) => row.usage?.windows.find((win) => !win.model && win.name === name);
+  const win = find(current);
+  if (!win?.windowSeconds || !win.remaining || !(win.resetAt > current.fetchedAt) ||
+      win.resetAt - current.fetchedAt > win.windowSeconds * SECOND_MS) return null;
+  let oldest = current.fetchedAt, remaining = win.remaining, samples = 1;
+  for (const item of items.slice(1)) {
+    const past = find(item);
+    if (!past || past.windowSeconds !== win.windowSeconds || !past.resetAt ||
+        Math.abs(past.resetAt - win.resetAt) > RESET_TOLERANCE_MS ||
+        item.fetchedAt < win.resetAt - win.windowSeconds * SECOND_MS ||
+        item.fetchedAt >= oldest || current.fetchedAt - item.fetchedAt > MAX_SPAN_MS ||
+        !Number.isFinite(past.remaining) || past.remaining < remaining) break;
+    oldest = item.fetchedAt;
+    remaining = past.remaining;
+    samples++;
+  }
+  const span = current.fetchedAt - oldest;
+  const drop = remaining - win.remaining;
+  if (samples < FORECAST_SAMPLES || span < MIN_SPAN_MS || drop < MIN_DROP) return null;
+  const estimate = current.fetchedAt + Math.ceil(span * win.remaining / drop);
+  return { samples, spanMinutes: Math.round(span / MINUTE_MS), resetAt: win.resetAt,
+    depletionAt: estimate < win.resetAt ? estimate : null };
 }
 
 function cardsSnapshot(credits) {
@@ -133,6 +166,12 @@ class AccountStore {
       db.exec('ROLLBACK');
       throw error;
     }
+  }
+
+  forecast(key, sampleId) {
+    const { items } = this.history(key);
+    if (items[0]?.id !== sampleId || !items[0].usage) return null;
+    return { primary: forecastWindow(items, '短期窗口'), secondary: forecastWindow(items, '长期窗口') };
   }
 
   list() {

@@ -8,16 +8,17 @@ const HOUR_MS = 60 * MINUTE_MS;
 const MAX_ACCOUNTS = 8;
 const MAX_NOTICES = 256;
 const INTERVALS = [5, 15, 30, 60];
+const QUICK_KEYS = ['', 'Ctrl+Shift+U', 'Ctrl+Alt+U', 'Ctrl+Shift+F12'];
 const WEEK_SECONDS = 7 * 24 * 60 * 60;
 const RESET_SAFETY_MS = MINUTE_MS;
-const DEFAULT_SETTINGS = Object.freeze({ autoRefresh: false, intervalMinutes: 15, tray: false,
+const DEFAULT_SETTINGS = Object.freeze({ autoRefresh: false, intervalMinutes: 15, tray: false, quickKey: '',
   lowAlerts: true, resetAlerts: true, cardAlerts: true, lowThreshold: 20, cardHours: 24,
   backupReminder: false, backupDays: 7, weeklyAlerts: false, weeklyHours: 24, resetRecheck: false });
 const hash = (text) => crypto.createHash('sha256').update(text).digest('hex');
 
 function validateSettings(value) {
   if (!value || Object.keys(DEFAULT_SETTINGS).some((key) => typeof value[key] !== typeof DEFAULT_SETTINGS[key]) ||
-      !INTERVALS.includes(value.intervalMinutes) || ![10, 20, 30].includes(value.lowThreshold) ||
+      !QUICK_KEYS.includes(value.quickKey) || !INTERVALS.includes(value.intervalMinutes) || ![10, 20, 30].includes(value.lowThreshold) ||
       ![6, 12, 24, 48].includes(value.cardHours) || ![1, 3, 7, 14].includes(value.backupDays) || ![1, 24].includes(value.weeklyHours)) {
     throw new Error('监控设置无效，请使用页面提供的选项。');
   }
@@ -39,7 +40,7 @@ class MonitorService {
       const data = JSON.parse(await fs.readFile(this.file, 'utf8'));
       if (!data.settings || typeof data.settings !== 'object' || Array.isArray(data.settings)) throw new Error('监控设置结构无效。');
       const settings = { ...data.settings };
-      for (const key of ['weeklyAlerts', 'weeklyHours', 'resetRecheck']) if (!Object.hasOwn(settings, key)) settings[key] = DEFAULT_SETTINGS[key];
+      for (const key of ['weeklyAlerts', 'weeklyHours', 'resetRecheck', 'quickKey']) if (!Object.hasOwn(settings, key)) settings[key] = DEFAULT_SETTINGS[key];
       this.settings = validateSettings(settings);
       const validHash = (key) => /^[a-f0-9]{64}$/.test(key);
       this.accounts = Object.fromEntries(Object.entries(data.accounts || {}).filter(([key]) => validHash(key)).slice(-MAX_ACCOUNTS));
@@ -175,4 +176,4 @@ class ResetRecheck {
   }
 }
 
-module.exports = { MonitorService, DEFAULT_SETTINGS, ResetRecheck, WEEK_SECONDS };
+module.exports = { MonitorService, DEFAULT_SETTINGS, ResetRecheck, WEEK_SECONDS, QUICK_KEYS };

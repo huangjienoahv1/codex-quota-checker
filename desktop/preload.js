@@ -14,6 +14,17 @@ contextBridge.exposeInMainWorld('quotaApp', {
   serviceStatus: () => ipcRenderer.invoke('quota:service-status'),
   openStatus: () => ipcRenderer.invoke('quota:open-status'),
   settings: () => ipcRenderer.invoke('quota:settings'),
+  configureAction: (id, remove) => ipcRenderer.invoke('quota:action', id, remove),
+  onActionsChanged: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('quota:actions-changed', listener);
+    return () => ipcRenderer.removeListener('quota:actions-changed', listener);
+  },
+  onShowQuota: (callback) => {
+    const listener = () => callback();
+    ipcRenderer.on('quota:show-overview', listener);
+    return () => ipcRenderer.removeListener('quota:show-overview', listener);
+  },
   saveSettings: (settings) => ipcRenderer.invoke('quota:save-settings', settings),
   onMonitorNotice: (callback) => {
     const listener = (_event, message) => callback(message);

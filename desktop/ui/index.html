@@ -52,6 +52,7 @@
         <label><input id="monitor-autoRefresh" type="checkbox"> 定时查询额度</label>
         <label>查询间隔<select id="monitor-intervalMinutes"><option value="5">5 分钟</option><option value="15">15 分钟</option><option value="30">30 分钟</option><option value="60">60 分钟</option></select></label>
         <label><input id="monitor-tray" type="checkbox"> 托盘常驻，关闭窗口时继续运行</label>
+        <label>全局快捷查看<select id="monitor-quickKey" aria-describedby="quick-key-status"></select></label>
         <label><input id="monitor-lowAlerts" type="checkbox"> 低额度提醒</label>
         <label>低额度阈值<select id="monitor-lowThreshold"><option value="10">10%</option><option value="20">20%</option><option value="30">30%</option></select></label>
         <label><input id="monitor-resetAlerts" type="checkbox"> 查询确认额度恢复时提醒</label>
@@ -62,8 +63,15 @@
         <label>临期提前量<select id="monitor-cardHours"><option value="6">6 小时</option><option value="12">12 小时</option><option value="24">24 小时</option><option value="48">48 小时</option></select></label>
         <label><input id="monitor-backupReminder" type="checkbox"> 完整备份过期提醒</label>
         <label>备份提醒周期<select id="monitor-backupDays"><option value="1">1 天</option><option value="3">3 天</option><option value="7">7 天</option><option value="14">14 天</option></select></label>
-      </div><p class="hint">后台查询、托盘和备份提醒默认关闭。额度通知需要开启定时查询；程序退出后不再监控。恢复提醒依据实际查询，倒计时结束不代表恢复。备份提醒不自动复制或修改聊天。</p>
+      </div><p class="hint">Windows 单击托盘图标查看速览，双击打开额度概览，右键打开菜单。额度通知需要开启定时查询，程序退出后停止监控。恢复提醒依据实际查询，备份提醒不会自动复制或修改聊天。</p>
+      <p id="quick-key-status" class="hint" role="status"></p>
       <button id="monitor-save" class="small">保存设置</button><p id="monitor-status" class="hint" role="status"></p>
+      <section id="quota-actions" hidden aria-labelledby="actions-title">
+        <h3 id="actions-title">本地程序联动</h3>
+        <p class="hint">先保存定时查询设置，再为当前账号选择可信的 EXE。联动单独确认后立即生效，仅本次运行有效。额度以通用窗口实测值为准，临期沿用上方提前量。</p>
+        <div id="action-rows"></div>
+        <p id="action-status" class="hint" role="status"></p>
+      </section>
     </details>
     <section class="windows" aria-label="额度窗口">
       <article class="quota-card" id="primary"><h2>短期窗口</h2><div class="numbers"><div><strong class="percent">—</strong><span class="remaining">剩余</span></div><span class="used">等待查询</span></div><div class="bar" role="progressbar" aria-label="短期窗口剩余额度" aria-valuemin="0" aria-valuemax="100"><div class="fill"></div></div><div class="reset-row"><span class="reset">重置时间待查询</span><span class="countdown">—</span></div></article>

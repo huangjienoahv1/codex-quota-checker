@@ -68,6 +68,21 @@ function renderPace(target, win) {
     ` · 采集时窗口已过 ${pace.elapsedPercent.toFixed(1)}%`;
 }
 
+/** 预测只作参考，超过预计时刻后需重新采集。 */
+function renderForecast(target, forecast) {
+  if (!forecast) {
+    target.textContent = '暂无预测 · 需同周期至少 3 次采集，跨度 10 分钟且消耗 ≥ 2 个百分点';
+    return;
+  }
+  const now = Date.now();
+  if (now >= forecast.resetAt || (forecast.depletionAt && now >= forecast.depletionAt)) {
+    target.textContent = now >= forecast.resetAt ? '已到重置时间，请刷新确认' : '已到预计耗尽时间，请刷新确认';
+    return;
+  }
+  const estimate = forecast.depletionAt ? '预计 ' + dateText(forecast.depletionAt) + ' 耗尽' : '预计重置前不会耗尽';
+  target.textContent = estimate + ` · 按近 ${forecast.spanMinutes} 分钟的 ${forecast.samples} 次采集估算`;
+}
+
 /** 渲染额度窗口：进度条和大号数字都表示剩余百分比。 */
 function renderWindow(id, win) {
   const root = typeof id === 'string' ? element(id) : id;
@@ -92,7 +107,15 @@ function renderWindow(id, win) {
   let pace = root.querySelector('.pace');
   if (!pace) { pace = document.createElement('p'); pace.className = 'hint pace'; root.append(pace); }
   renderPace(pace, win);
-  if (win) paceWindows.push({ element: pace, win });
+  let forecast;
+  if (id === 'primary' || id === 'secondary') {
+    forecast = root.querySelector('.forecast');
+    if (!forecast) { forecast = document.createElement('p'); forecast.className = 'hint forecast'; root.append(forecast); }
+    forecast.hidden = !known || remaining <= 0 || !Number.isFinite(reset) || !win.limit_window_seconds ||
+      !result?.forecast || reset <= result.fetchedAt;
+    if (!forecast.hidden) renderForecast(forecast, result.forecast?.[id]);
+  }
+  if (win) paceWindows.push({ element: pace, win, forecast, id });
 }
 
 /** 可选模型额度逐窗口校验；坏数据明确提示，不影响通用额度与有效的其他窗口。 */
@@ -255,7 +278,10 @@ function renderCredits() {
 /** 更新倒计时和即将到期提示，卡片有效性仍以本次官方接口结果为准。 */
 function tick() {
   proPanel.tick();
-  paceWindows.forEach((item) => renderPace(item.element, item.win));
+  paceWindows.forEach((item) => {
+    renderPace(item.element, item.win);
+    if (item.forecast && !item.forecast.hidden) renderForecast(item.forecast, result.forecast?.[item.id]);
+  });
   countdowns.forEach((item) => {
     const remaining = item.time - Date.now();
     item.element.textContent = remaining > 0 ? duration(remaining) : item.row ? '已到期 · 请刷新确认' : '已到重置时间 · 请刷新';
@@ -314,7 +340,7 @@ async function refresh(snapshot = null) {
       element('notice').hidden = false;
     }
     renderCredits();
-    const notices = [!element('notice').hidden ? element('notice').textContent : '', result.source_notice, result.monitor_error, result.account_record_error].filter(Boolean);
+    const notices = [!element('notice').hidden ? element('notice').textContent : '', result.source_notice, result.monitor_error, result.account_record_error, result.forecast_error].filter(Boolean);
     if (notices.length) { element('notice').textContent = notices.join('\n'); element('notice').hidden = false; }
     tick();
     element('status').textContent = (result.source === 'app-server' ? '官方 App Server' : '原 HTTP 查询') + ' · 查询快照仅保存在本机 · 额度以本次查询结果为准';

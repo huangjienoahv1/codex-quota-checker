@@ -332,6 +332,11 @@ summary { width: fit-content; cursor: pointer; font-weight: 500; color: var(--te
 .settings-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin-top: 16px; }
 .settings-grid label { display: flex; align-items: center; gap: 8px; }
 .settings-grid select { min-width: 80px; }
+#quick-key-status.error { color: var(--red); font-weight: 600; }
+#quota-actions { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--border); }
+#action-rows > div { display: grid; grid-template-columns: 7em minmax(0, 1fr) auto auto; align-items: center; gap: 10px; margin-top: 10px; }
+#action-rows span { color: var(--muted); overflow-wrap: anywhere; font-size: 13px; }
+#action-rows .small { min-height: 32px; padding: 5px 10px; }
 .app-tabs { overflow-x: auto; }
 .app-tabs button { white-space: nowrap; }
 .search-snippet { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
