@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Codex 额度查询 · 桌面连接</title>
+  <style>
+    body { margin: 12vh auto; max-width: 460px; padding: 24px; background: #f5f7f9; color: #18252d; font: 15px/1.7 "Segoe UI", "Microsoft YaHei", sans-serif; }
+    main { border: 1px solid #dfe6e9; border-radius: 14px; background: white; padding: 28px; }
+    h1 { font-size: 22px; margin: 0; }
+    p { color: #536670; }
+    strong { display: block; color: #147d64; font: bold 26px monospace; letter-spacing: 3px; }
+    button { cursor: pointer; padding: 9px 16px; border: 1px solid #147d64; color: #147d64; background: white; border-radius: 7px; font: inherit; }
+    #allow { background: #147d64; color: white; margin-right: 8px; }
+  </style>
+  <script type="module" src="desktop.js"></script>
+</head>
+<body>
+  <main>
+    <h1>Codex 额度查询</h1>
+    <p id="status" role="status">正在连接本机桌面程序…</p>
+    <section id="pair" hidden>
+      <strong id="code"></strong>
+      <p>仅当你在桌面「账号面板」发起查询且配对码一致时允许。以后此桌面程序可直接查询该个人资料的邮箱、套餐、额度和重置卡摘要。不会传输登录凭据。</p>
+      <button id="allow">允许并记住</button><button id="deny">取消</button>
+    </section>
+  </main>
+</body>
+</html>

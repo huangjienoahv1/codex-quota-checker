@@ -391,18 +391,26 @@ async function queryQuota({ includeFeatures = false, includeIdentity = false, in
 
 /** 只导出身份哈希供桌面校验账号切换，凭据和 JWT 内容始终留在本模块。 */
 function identityFromAuth(auth, email, accountId = auth?.tokens?.account_id) {
-  let subject = null;
+  let subject = null, browserUser = null;
   for (const token of [auth?.tokens?.id_token, auth?.tokens?.access_token]) {
     if (typeof token !== 'string') continue;
     try {
       const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
-      if (typeof claims.sub === 'string' && claims.sub) { subject = claims.sub; break; }
+      if (!subject && typeof claims.sub === 'string' && claims.sub) subject = claims.sub;
+      const scope = claims['https://api.openai.com/auth'];
+      const webId = scope?.chatgpt_user_id || scope?.user_id;
+      if (typeof webId === 'string' && webId && (!scope.chatgpt_account_id || scope.chatgpt_account_id === accountId)) {
+        if (browserUser && browserUser !== webId) { browserUser = null; break; }
+        browserUser = webId;
+      }
     } catch { /* 不可解析的凭据不提供分组依据，查询认证仍由官方接口处理。 */ }
   }
   const label = typeof email === 'string' ? email.trim().toLowerCase() : null;
   const user = subject ? ['subject', subject] : label ? ['email', label] : null;
-  return { accountId: accountId || null, identityKey: user && accountId
-    ? require('node:crypto').createHash('sha256').update(JSON.stringify([accountId, user])).digest('hex') : null };
+  // 保留既有本机标识用于用卡和监控。网页会话使用 chatgpt_user_id，仍须限定工作空间。
+  const hash = (who) => require('node:crypto').createHash('sha256').update(JSON.stringify([accountId, who])).digest('hex');
+  return { accountId: accountId || null, identityKey: user && accountId ? hash(user) : null,
+    browserKey: browserUser && accountId ? hash(['subject', browserUser]) : null };
 }
 
 function readQuotaIdentity(email = null, accountId = undefined) {
@@ -418,7 +426,7 @@ function proQuotaModule() {
 }
 
 /** 只接受当前额度快照对应的身份。查询期间固定使用同一凭据，结束后再次核对。 */
-async function estimateProUsage(identityKey, options) {
+async function estimateProUsage(identityKey, options, signal) {
   const auth = readCodexAuth();
   const changed = '登录账号已变化或身份不明，请先刷新额度。';
   if (!identityKey || !auth?.tokens?.access_token || (auth.auth_mode && auth.auth_mode !== 'chatgpt') ||
@@ -429,7 +437,7 @@ async function estimateProUsage(identityKey, options) {
     const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
     userId = claims['https://api.openai.com/auth']?.chatgpt_user_id;
   } catch { /* 不透明令牌无法核对共享聊天的所有者，统计时排除。 */ }
-  const summary = await proQuotaModule().estimateProUsage({ token, accountId, userId }, options);
+  const summary = await proQuotaModule().estimateProUsage({ token, accountId, userId }, options, signal);
   if (readQuotaIdentity().identityKey !== identityKey) throw new Error(changed);
   return summary;
 }

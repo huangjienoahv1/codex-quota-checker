@@ -71,7 +71,7 @@ function createOfficialQuery(core, connect = connectAppServer) {
   return async ({ expectedIdentityKey = null } = {}) => {
     const before = core.readQuotaIdentity();
     const assertExpected = (identity) => {
-      if (expectedIdentityKey && identity.identityKey !== expectedIdentityKey) throw Object.assign(new Error('当前账号已切换，本次重置复查已取消。'), { code: 'ACCOUNT_CHANGED' });
+      if (expectedIdentityKey && identity.identityKey !== expectedIdentityKey) throw Object.assign(new Error('当前账号已切换，本次查询已取消。'), { code: 'ACCOUNT_CHANGED' });
     };
     assertExpected(before);
     let client, result, accountEmail;

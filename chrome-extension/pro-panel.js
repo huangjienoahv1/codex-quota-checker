@@ -1,7 +1,7 @@
 'use strict';
 
 /** 桌面和插件共用交互。只保留当前页面、当前身份下的一次统计摘要。 */
-window.createProPanel = function createProPanel(run) {
+window.createProPanel = function createProPanel(run, historySetting) {
   const panel = document.getElementById('pro-panel');
   const el = (tag, parent, text = '', className = '') => {
     const node = document.createElement(tag);
@@ -14,8 +14,15 @@ window.createProPanel = function createProPanel(run) {
   server.setAttribute('role', 'status');
   const estimate = el('div', panel, '', 'pro-estimate');
   estimate.setAttribute('role', 'status');
-  const box = el('details', panel);
-  el('summary', box, '按聊天历史估算次数');
+  const label = el('label', panel, '', 'pro-toggle');
+  const toggle = el('input', label);
+  toggle.type = 'checkbox';
+  toggle.disabled = true;
+  label.append('允许读取聊天历史估算 Pro 次数');
+  const notice = el('div', panel, '', 'pro-warning');
+  notice.setAttribute('role', 'alert');
+  const box = el('div', panel);
+  box.hidden = true;
   el('p', box, 'GPT-6 Pro 和 GPT-5.6 Sol Pro 合并计数。月初或周一只是估算起点，请按实际重置时间调整。', 'hint');
   const controls = el('div', box, '', 'pro-controls');
   const preset = el('select', el('label', controls, '估算方案'));
@@ -34,13 +41,16 @@ window.createProPanel = function createProPanel(run) {
   button.type = 'button';
   el('p', box, '点击后只读获取当前账号的普通、归档及项目聊天详情，仅在本机内存统计。删除、临时或共享聊天可能漏计。', 'hint');
   let scope = null, revision = 0, busy = false, summary = null, limits = null, cached = false;
+  let enabled = false;
   const dateText = (time) => new Date(time).toLocaleString('zh-CN', {
     month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
   });
   function updateControls() {
-    preset.disabled = since.disabled = busy || !scope;
-    limit.disabled = busy || preset.value !== 'custom';
-    button.disabled = busy || !scope || !preset.value;
+    const unavailable = !enabled || !scope || busy || toggle.disabled;
+    box.hidden = !enabled || !scope;
+    preset.disabled = since.disabled = unavailable;
+    limit.disabled = unavailable || preset.value !== 'custom';
+    button.disabled = unavailable || !preset.value;
     button.textContent = busy ? '正在统计…' : '估算 Pro 次数';
   }
   function clearEstimate() {
@@ -81,11 +91,32 @@ window.createProPanel = function createProPanel(run) {
     if (server.textContent !== text) server.textContent = text;
     server.classList.toggle('pro-warning', Boolean(limits?.warning || rows.some((row) => row.exhausted || row.remaining == null)));
   }
+  async function syncSetting(value) {
+    toggle.disabled = true;
+    notice.textContent = '';
+    if (value === false) {
+      preset.value = '';
+      choosePreset();
+      box.hidden = true;
+    }
+    try {
+      enabled = (await historySetting(value)) === true;
+      toggle.checked = enabled;
+    } catch (error) {
+      toggle.checked = enabled;
+      notice.textContent = '历史读取设置未生效，请重试。' + error.message;
+    } finally {
+      toggle.disabled = false;
+      updateControls();
+    }
+  }
+  toggle.addEventListener('change', () => syncSetting(toggle.checked));
+  void syncSetting();
   preset.addEventListener('change', choosePreset);
   since.addEventListener('input', clearEstimate);
   limit.addEventListener('input', clearEstimate);
   button.addEventListener('click', async () => {
-    if (!scope || busy) return;
+    if (!enabled || toggle.disabled || !scope || busy || !preset.value) return;
     clearEstimate();
     const start = new Date(since.value).getTime();
     if (!Number.isFinite(start) || !Number.isSafeInteger(limit.valueAsNumber) || limit.valueAsNumber < 1) {
@@ -114,13 +145,12 @@ window.createProPanel = function createProPanel(run) {
       if (scope !== next) {
         scope = next;
         preset.value = '';
-        box.open = false;
         choosePreset();
       }
       limits = data;
       cached = isCached;
       panel.hidden = !scope && !data;
-      box.hidden = !scope;
+      updateControls();
       showServer();
       showEstimate();
     },

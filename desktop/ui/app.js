@@ -17,7 +17,7 @@ let result = null;
 let countdowns = [];
 let paceWindows = [];
 const element = (id) => document.getElementById(id);
-const proPanel = window.createProPanel((key, options) => window.quotaApp.estimatePro(key, options));
+const proPanel = window.createProPanel(window.quotaApp.estimatePro, window.quotaApp.proHistory);
 
 /** 本地时间显示；时刻缺失时明确显示未知，不推测到期时间。 */
 function dateText(ms) {

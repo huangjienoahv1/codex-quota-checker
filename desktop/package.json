@@ -42,6 +42,7 @@
       "tray-preload.js",
       "quota-actions.js",
       "account-store.js",
+      "chrome-quota.js",
       "status-service.js",
       "history-tools.js",
       "full-restore.js"

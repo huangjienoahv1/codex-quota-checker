@@ -20,6 +20,7 @@ const { traySummary, trayBitmap, ICON_SIZE } = require('./tray-summary');
 const { TrayPanel } = require('./tray-panel');
 const { QuotaActions, EVENTS, inspectProgram } = require('./quota-actions');
 const { AccountStore } = require('./account-store');
+const { ChromeQuota } = require('./chrome-quota');
 const { ResetService } = require('./reset-service');
 const { createStatusReader, STATUS_URL } = require('./status-service');
 const readStatus = createStatusReader((url, options) => net.fetch(url, options));
@@ -32,7 +33,7 @@ const actions = new QuotaActions(quotaCore.readQuotaIdentity);
 let choosingAction = false;
 let mainWindow = null;
 let pendingQuery = null;
-let estimatingPro = false;
+let proScan = null;
 let currentQuotaIdentity = null;
 let currentQuota = null;
 let resets = null;
@@ -40,6 +41,7 @@ let history = null;
 let monitor = null;
 let monitorLoadError = null;
 let accounts = null;
+let chromeQuota = null;
 let accountRecordError = null;
 let lastQueryFailed = false;
 let tray = null;
@@ -217,12 +219,16 @@ function createWindow() {
 /** 手动和定时刷新合并查询，通知只依据成功的实际响应。 */
 function refreshQuota(options = {}) {
   if (options.expectedIdentityKey && quotaCore.readQuotaIdentity().identityKey !== options.expectedIdentityKey) {
-    return Promise.reject(Object.assign(new Error('账号已切换，取消重置复查。'), { code: 'ACCOUNT_CHANGED' }));
+    return Promise.reject(Object.assign(new Error('本机账号已切换，已取消本次查询。'), { code: 'ACCOUNT_CHANGED' }));
   }
   if (!pendingQuery) {
     const requestedGeneration = generation;
     pendingQuery = queryQuota(options)
       .then(async (data) => {
+        if (options.expectedIdentityKey && (data.identityKey !== options.expectedIdentityKey ||
+            quotaCore.readQuotaIdentity().identityKey !== options.expectedIdentityKey)) {
+          throw new Error('查询期间本机账号已切换，已取消本次查询。');
+        }
         if (options.periodic && requestedGeneration === generation) {
           const automatic = await resets.onTimer(data);
           if (automatic) {
@@ -420,7 +426,22 @@ if (!app.requestSingleInstanceLock()) {
     }
   });
   app.whenReady().then(async () => {
-    accounts = new AccountStore(path.join(app.getPath('userData'), 'quota-records.sqlite'));
+    accounts = new AccountStore(path.join(app.getPath('userData'), 'quota-records.sqlite'), quotaCore.readQuotaIdentity);
+    chromeQuota = new ChromeQuota(app.getPath('userData'), accounts, quotaCore.readQuotaIdentity, refreshQuota);
+    ipcMain.handle('quota:chrome-profiles', async (event) => {
+      checkSender(event);
+      try { return { ok: true, data: await chromeQuota.list() }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    });
+    ipcMain.handle('quota:chrome-query', async (event, id, batch, identify) => {
+      checkSender(event);
+      try { return { ok: true, data: await chromeQuota.query(id, batch, identify === true) }; }
+      catch (error) { return { ok: false, error: error.message }; }
+    });
+    ipcMain.handle('quota:chrome-cancel', (event) => {
+      checkSender(event);
+      chromeQuota.cancel();
+    });
     ipcMain.handle('quota:accounts', (event) => {
       checkSender(event);
       try { return { ok: true, data: accounts.list(), recordError: accountRecordError, lastQueryFailed }; }
@@ -496,17 +517,27 @@ if (!app.requestSingleInstanceLock()) {
       checkSender(event);
       return refreshQuota();
     });
+    ipcMain.handle('quota:pro-history', async (event, enabled) => {
+      checkSender(event);
+      if (monitorLoadError) throw new Error(monitorLoadError);
+      if (enabled === undefined) return monitor.proHistoryEnabled;
+      if (enabled === false) proScan?.abort();
+      return monitor.setProHistory(enabled);
+    });
     ipcMain.handle('quota:estimate-pro', async (event, identityKey, options) => {
       checkSender(event);
+      await monitor.queue;
+      if (!monitor.proHistoryEnabled) return { ok: false, error: '请先开启聊天历史估算。' };
       if (!identityKey || identityKey !== currentQuotaIdentity) return { ok: false, error: '请先刷新当前账号的额度。' };
-      if (estimatingPro) return { ok: false, error: '正在统计 Pro 次数，请稍后重试。' };
-      estimatingPro = true;
+      if (proScan) return { ok: false, error: '正在统计 Pro 次数，请稍后重试。' };
+      proScan = new AbortController();
       try {
-        const data = await quotaCore.estimateProUsage(identityKey, options);
+        const data = await quotaCore.estimateProUsage(identityKey, options, proScan.signal);
+        if (proScan.signal.aborted) throw new Error('已取消聊天历史估算。');
         if (identityKey !== currentQuotaIdentity) throw new Error('账号已切换，请重新查询。');
         return { ok: true, data };
       } catch (error) { return { ok: false, error: error.message }; }
-      finally { estimatingPro = false; }
+      finally { proScan = null; }
     });
     ipcMain.handle('quota:open-usage', (event) => {
       checkSender(event);
@@ -536,6 +567,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on('window-all-closed', () => { if (!tray) app.quit(); });
   app.on('before-quit', () => {
     quitting = true;
+    chromeQuota?.cancel();
     quickPanel?.close();
     configureShortcut('');
     recheck.cancel(); closeAppServers(); clearTimeout(trayTimer); clearInterval(refreshTimer); clearInterval(reminderTimer);

@@ -105,7 +105,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-v
 .countdown { text-align: right; }
 .credits { margin-top: 24px; }
 #pro-panel { margin-top: 14px; }
-#pro-panel summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+#pro-panel .pro-toggle { display: flex; align-items: center; cursor: pointer; font-weight: 600; }
 #pro-panel .pro-server { white-space: pre-line; color: var(--muted); margin: 8px 0 12px; }
 #pro-panel .pro-warning { color: var(--amber); }
 #pro-panel .pro-estimate:not(:empty) { margin: 12px 0; padding: 12px; border-radius: 8px; background: var(--subtle); }
@@ -347,6 +347,16 @@ mark { background: #fff0b3; color: #3d3015; border-radius: 2px; }
 @media (max-width: 720px) { .settings-grid { grid-template-columns: 1fr; } }
 
 /* 账号面板复用现有表格；宽表只在自身容器横向滚动。 */
+#chrome-quota { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px 20px; margin: 16px 0; }
+#chrome-quota h3 { margin: 0; }
+#chrome-code { color: var(--accent); font: 600 14px monospace; letter-spacing: 1px; }
+#chrome-profiles { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(215px, 1fr)); margin-bottom: 10px; }
+#chrome-profiles label { border: 1px solid var(--border); border-radius: 7px; padding: 9px 12px; overflow-wrap: anywhere; cursor: pointer; }
+#chrome-profiles label:has(:checked) { background: var(--accent-soft); border-color: #98beb1; }
+#chrome-profiles label:has(:disabled) { cursor: default; }
+#chrome-profiles small { display: block; margin-left: 22px; color: var(--muted); }
+#chrome-profiles small.account-warning { color: var(--amber); }
+#chrome-status { margin-top: 10px; font-size: 13px; }
 .accounts-table table { min-width: 1100px; white-space: normal; }
 .accounts-table caption { padding: 12px 14px; text-align: left; color: var(--muted); }
 .accounts-table th, .accounts-table td { vertical-align: top; }

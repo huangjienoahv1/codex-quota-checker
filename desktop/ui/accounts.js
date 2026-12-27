@@ -144,12 +144,12 @@
   function render() {
     rows.replaceChildren();
     const query = search.value.trim().toLowerCase();
-    const visible = accounts.filter((account) => [account.alias, account.label, account.plan, PLAN_NAMES[account.plan], account.key].filter(Boolean).join(' ').toLowerCase().includes(query));
+    const visible = accounts.filter((account) => [account.alias, account.label, account.plan, PLAN_NAMES[account.plan], ...account.keys].filter(Boolean).join(' ').toLowerCase().includes(query));
     visible.sort((a, b) => sort.value === 'recent' ? b.lastAttemptAt - a.lastAttemptAt :
       (sortTime(a) - sortTime(b) || b.lastAttemptAt - a.lastAttemptAt));
     document.getElementById('accounts-count').textContent = '共 ' + accounts.length + ' 个账号，当前显示 ' + visible.length + ' 个。';
     document.getElementById('accounts-empty').hidden = visible.length > 0;
-    document.getElementById('accounts-empty').textContent = accounts.length ? '没有匹配的账号，请调整搜索条件。' : '尚无账号记录。请在额度概览查询，或切换 Codex 登录后再次查询。';
+    document.getElementById('accounts-empty').textContent = accounts.length ? '没有匹配的账号，请调整搜索条件。' : '尚无账号记录。请先查询额度。';
     document.getElementById('accounts-table').hidden = !visible.length;
     visible.forEach((account) => {
       const row = node('tr');
@@ -221,10 +221,123 @@
     } finally { if (request === generation) reload.disabled = false; }
   }
 
+  const chromePanel = document.getElementById('chrome-quota');
+  const chromeList = document.getElementById('chrome-profiles');
+  const chromeStatus = document.getElementById('chrome-status');
+  const scan = document.getElementById('chrome-scan');
+  const queryChrome = document.getElementById('chrome-query');
+  const cancel = document.getElementById('chrome-cancel');
+  const identify = document.getElementById('chrome-identify');
+  let profiles = [];
+  let running = false, stopped = false, scanning = false;
+
+  function updateControls() {
+    const count = profiles.filter((p) => p.input.checked).length;
+    queryChrome.disabled = running || scanning || !count;
+    queryChrome.textContent = running ? '查询中…' : count ? '查询所选额度（' + count + '）' : '查询所选额度';
+    scan.disabled = running || scanning;
+    identify.disabled = running;
+    cancel.hidden = !running;
+    cancel.disabled = stopped;
+    for (const p of profiles) p.input.disabled = running || !!p.issue;
+  }
+
+  async function scanChrome() {
+    if (running || scan.disabled) return;
+    scanning = true;
+    updateControls();
+    chromeStatus.textContent = '正在读取 Chrome 个人资料…';
+    try {
+      const response = await window.quotaApp.chromeProfiles();
+      if (!response.ok) throw new Error(response.error);
+      if (!response.data) return;
+      chromePanel.hidden = false;
+      const { code, profiles: found } = response.data;
+      document.getElementById('chrome-code').textContent = code ? '配对码 ' + code : '';
+      const choices = new Map(profiles.filter((p) => !p.issue).map((p) => [p.id, p.input.checked]));
+      chromeList.replaceChildren();
+      profiles = found.map((p) => {
+        const label = node('label');
+        const input = node('input');
+        input.type = 'checkbox';
+        input.checked = !p.issue && (choices.get(p.id) ?? true);
+        input.addEventListener('change', updateControls);
+        const detail = node('small', p.issue || (p.local ? '当前本机登录 · 无需打开 Chrome' : p.known ? '通过 Chrome 查询' : '首次查询将识别账号'));
+        label.append(input, node('strong', p.name), ' · ' + p.id, detail);
+        chromeList.append(label);
+        return { ...p, input, detail };
+      });
+      chromeStatus.textContent = code ? '查询成功后，额度和重置卡会写入下方账号记录。' : '请在目标个人资料中加载并启用本项目的 Chrome 插件。';
+    } catch (error) {
+      chromePanel.hidden = false;
+      chromeStatus.textContent = error.message;
+      profiles = [];
+      chromeList.replaceChildren();
+      document.getElementById('chrome-code').textContent = '';
+    } finally { scanning = false; updateControls(); }
+  }
+
+  async function querySelected() {
+    const selected = profiles.filter((p) => !p.issue && p.input.checked);
+    if (running || scanning || !selected.length) return;
+    running = true; stopped = false;
+    updateControls();
+    const batch = crypto.randomUUID();
+    let success = 0, failed = 0, duplicates = 0, localCount = 0;
+    for (const p of selected) {
+      p.detail.textContent = '等待查询';
+      p.detail.className = '';
+    }
+    try {
+      for (const p of selected) {
+        if (stopped) { p.detail.textContent = '已跳过'; continue; }
+        chromeStatus.textContent = '正在查询 ' + p.name + '（' + (success + failed + duplicates + 1) + '/' + selected.length + '）';
+        p.detail.textContent = '正在核对登录并查询…';
+        try {
+          const response = await window.quotaApp.queryChrome(p.id, batch, identify.checked);
+          if (!response.ok) throw new Error(response.error);
+          const { label, windows, cardsOk, local, duplicate } = response.data;
+          if (duplicate) duplicates++;
+          else { success++; if (local) localCount++; }
+          const source = duplicate ? '已去重' : local ? '本机采集' : 'Chrome';
+          const summary = windows.map((win) => windowLabel({ limit_window_seconds: win.windowSeconds }, win.name) +
+            '剩余 ' + win.remaining.toFixed(0) + '%').join(' · ');
+          p.detail.textContent = source + ' · ' + label + ' · ' + (summary || '接口未提供额度窗口') + (cardsOk ? '' : ' · 卡片查询失败');
+          if (!cardsOk) p.detail.className = 'account-warning';
+          await loadAccounts();
+        } catch (error) {
+          failed++;
+          p.detail.textContent = error.message;
+          p.detail.className = 'account-warning';
+        }
+      }
+      chromeStatus.textContent = (stopped ? '已停止' : '查询完成') + '，更新 ' + success + ' 个账号（本机 ' + localCount +
+        '，Chrome ' + (success - localCount) + '），去重 ' + duplicates + ' 份资料，失败 ' + failed + ' 份。';
+    } finally { running = false; identify.checked = false; updateControls(); }
+  }
+
+  scan.addEventListener('click', scanChrome);
+  queryChrome.addEventListener('click', querySelected);
+  cancel.addEventListener('click', async () => {
+    stopped = true;
+    cancel.disabled = true;
+    try { await window.quotaApp.cancelChrome(); }
+    catch (error) { chromeStatus.textContent = '当前查询未能取消，后续资料将跳过。' + error.message; }
+  });
   reload.addEventListener('click', () => { void loadAccounts(); });
   search.addEventListener('input', render);
   sort.addEventListener('change', render);
-  document.getElementById('tab-accounts').addEventListener('click', () => { void loadAccounts(); });
-  window.quotaApp.onUpdate(() => { if (!panel.hidden) void loadAccounts(); });
+  document.getElementById('tab-accounts').addEventListener('click', () => {
+    void loadAccounts();
+    void scanChrome();
+  });
+  let lastLocalKey;
+  window.quotaApp.onUpdate((result) => {
+    const changed = result?.identityKey !== lastLocalKey;
+    lastLocalKey = result?.identityKey;
+    if (panel.hidden) return;
+    void loadAccounts();
+    if (changed && !running) void scanChrome();
+  });
   setInterval(tick, TICK_MS);
 })();

@@ -9,7 +9,7 @@
 import {
   ACCOUNT_SELECTION_REQUIRED, CACHE_KEY, CACHE_MAX_AGE_MS, SELECTION_KEY, QUERY_STATUS_KEY,
   QUERY_MESSAGE, UPDATE_MESSAGE, SETTINGS_KEY, SETTINGS_MESSAGE, PRO_MESSAGE, RESET_MESSAGE,
-  REFRESH_INTERVALS, normalizeRefreshSettings,
+  REFRESH_INTERVALS, normalizeRefreshSettings, PRO_HISTORY_KEY,
   fetchAccount, fetchSessionToken, fetchUsage,
   fetchCredits, consumeCredit, fetchFeatureLimits, applyBadge, validateUsage, validateCredits,
 } from './core.js';
@@ -22,7 +22,12 @@ const ALARM_NAME = 'badge-refresh';
 let inFlight = null;
 let resetTask = null;
 let currentSnapshot = null;
-let estimatingPro = false;
+let proScan = null;
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes[PRO_HISTORY_KEY] && changes[PRO_HISTORY_KEY].newValue !== true) {
+    proScan?.abort();
+  }
+});
 let alarmTask = Promise.resolve();
 
 /** 广播已确认身份的快照；弹窗关闭时没有监听者属于正常情况。 */
@@ -248,14 +253,18 @@ async function checkScope(userId, accountId) {
 
 /** 历史只在弹窗明确请求后读取，不随闹钟执行，不写入额度缓存。 */
 async function estimateCurrentPro({ userId, accountId, options }) {
-  if (estimatingPro) throw new Error('正在统计 Pro 次数，请稍后重试。');
-  estimatingPro = true;
+  if (proScan) throw new Error('正在统计 Pro 次数，请稍后重试。');
+  proScan = new AbortController();
   try {
+    if ((await chrome.storage.local.get(PRO_HISTORY_KEY))[PRO_HISTORY_KEY] !== true) {
+      throw new Error('请先开启聊天历史估算。');
+    }
     const session = await checkScope(userId, accountId);
-    const summary = await estimateProUsage({ token: session.accessToken, accountId, userId: session.user.id, web: true }, options);
+    const summary = await estimateProUsage({ token: session.accessToken, accountId, userId: session.user.id, web: true }, options, proScan.signal);
     await checkScope(userId, accountId);
+    if (proScan.signal.aborted) throw new Error('已取消聊天历史估算。');
     return summary;
-  } finally { estimatingPro = false; }
+  } finally { proScan = null; }
 }
 
 async function checkedSnapshot({ userId, accountId, creditId, creditsSavedAt }) {

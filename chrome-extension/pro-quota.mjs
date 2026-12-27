@@ -95,6 +95,7 @@ function collectTurns(detail, since, until, turns, warnings) {
 function makeReader({ token, accountId, web }, signal) {
   let totalBytes = 0;
   return async (path) => {
+    if (signal.aborted) throw new Error('读取聊天超时或已取消');
     let response;
     try {
       response = await fetch('https://chatgpt.com/backend-api/' + path, {
@@ -201,7 +202,7 @@ async function listChats(read, accountId, since, warnings) {
 }
 
 /** 只在手动操作时运行。结果缺少覆盖范围时仅报告已观察轮次，避免把漏算显示成可用余额。 */
-export async function estimateProUsage(auth, { since, limit }) {
+export async function estimateProUsage(auth, { since, limit }, cancelSignal) {
   const until = Date.now();
   if (!auth?.token || !auth.accountId) throw new Error('请先登录并选择 ChatGPT 账户。');
   if (!Number.isSafeInteger(since) || since > until || since < until - MAX_RANGE_MS) {
@@ -210,13 +211,14 @@ export async function estimateProUsage(auth, { since, limit }) {
   if (!count(limit) || !limit) throw new Error('请填写有效的周期总次数。');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), SCAN_TIMEOUT_MS);
-  const read = makeReader(auth, controller.signal);
+  const signal = cancelSignal ? AbortSignal.any([controller.signal, cancelSignal]) : controller.signal;
+  const read = makeReader(auth, signal);
   const warnings = new Set(), turns = new Set();
   try {
     const ids = await listChats(read, auth.accountId, since, warnings);
     let index = 0, scanned = 0;
     async function scanNext() {
-      while (index < ids.length && !controller.signal.aborted) {
+      while (index < ids.length && !signal.aborted) {
         const id = ids[index++];
         const detail = await read('conversation/' + id);
         if ((detail?.conversation_id ?? detail?.id) !== id || (detail.workspace_id && detail.workspace_id !== auth.accountId)) {
@@ -230,6 +232,7 @@ export async function estimateProUsage(auth, { since, limit }) {
       }
     }
     await Promise.all(Array.from({ length: CONCURRENCY }, scanNext));
+    if (cancelSignal?.aborted) throw new Error('已取消聊天历史估算。');
     if (controller.signal.aborted) throw new Error('读取超时，请缩短统计范围。');
     const used = turns.size;
     return { since, until, limit, used, scanned, remaining: warnings.size || used > limit ? null : limit - used,

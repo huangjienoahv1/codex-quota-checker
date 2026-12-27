@@ -65,9 +65,11 @@ export const SELECTION_KEY = 'selectedAccount';
 export const QUERY_STATUS_KEY = 'lastQueryStatus';
 export const QUERY_MESSAGE = 'quota-query';
 export const PRO_MESSAGE = 'quota-estimate-pro';
+export const PRO_HISTORY_KEY = 'proHistoryEnabled';
 export const RESET_MESSAGE = 'quota-reset-credit';
 export const UPDATE_MESSAGE = 'quota-update';
 export const SETTINGS_KEY = 'refreshSettings';
+export const PAIR_KEY = 'trustedQuotaDesktop';
 export const SETTINGS_MESSAGE = 'quota-settings';
 export const REFRESH_INTERVALS = [5, 15, 30, 60];
 

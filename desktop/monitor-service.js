@@ -30,6 +30,7 @@ class MonitorService {
     this.file = file;
     this.deliver = deliver;
     this.settings = { ...DEFAULT_SETTINGS };
+    this.proHistoryEnabled = false;
     this.accounts = {};
     this.notices = {};
     this.queue = Promise.resolve();
@@ -45,6 +46,7 @@ class MonitorService {
       const validHash = (key) => /^[a-f0-9]{64}$/.test(key);
       this.accounts = Object.fromEntries(Object.entries(data.accounts || {}).filter(([key]) => validHash(key)).slice(-MAX_ACCOUNTS));
       this.notices = Object.fromEntries(Object.entries(data.notices || {}).filter(([key, value]) => validHash(key) && Number.isFinite(value)).slice(-MAX_NOTICES));
+      this.proHistoryEnabled = data.proHistoryEnabled === true;
     } catch (error) {
       if (error.code !== 'ENOENT') throw new Error('监控设置无法读取，后台监控未启用：' + error.message);
     }
@@ -57,14 +59,23 @@ class MonitorService {
     return task;
   }
 
-  async save() {
+  async save(proHistoryEnabled = this.proHistoryEnabled) {
     const temp = this.file + '.' + crypto.randomUUID() + '.tmp';
     const handle = await fs.open(temp, 'wx', 0o600);
     try {
-      await handle.writeFile(JSON.stringify({ settings: this.settings, accounts: this.accounts, notices: this.notices }));
+      await handle.writeFile(JSON.stringify({ settings: this.settings, accounts: this.accounts, notices: this.notices, proHistoryEnabled }));
       await handle.sync();
     } finally { await handle.close(); }
     await fs.rename(temp, this.file);
+  }
+
+  setProHistory(enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('聊天历史估算设置无效。');
+    return this.serial(async () => {
+      await this.save(enabled);
+      this.proHistoryEnabled = enabled;
+      return enabled;
+    });
   }
 
   update(value) {

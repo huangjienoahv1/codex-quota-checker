@@ -16,10 +16,10 @@ import {
   EXPIRING_SOON_MS,
   CACHE_MAX_AGE_MS,
   QUERY_MESSAGE,
-  PRO_MESSAGE,
+  PRO_MESSAGE, PRO_HISTORY_KEY,
   RESET_MESSAGE,
   UPDATE_MESSAGE,
-  SETTINGS_KEY, SETTINGS_MESSAGE, REFRESH_INTERVALS, normalizeRefreshSettings,
+  SETTINGS_KEY, SETTINGS_MESSAGE, PAIR_KEY, REFRESH_INTERVALS, normalizeRefreshSettings,
   PLAN_TYPE_NAMES,
   clampPercent, quotaWindowLabel,
   formatDuration,
@@ -38,6 +38,10 @@ let requestedAccountId = null;
 const proPanel = window.createProPanel((scope, options) => {
   const [userId, accountId] = JSON.parse(scope);
   return chrome.runtime.sendMessage({ type: PRO_MESSAGE, userId, accountId, options });
+}, async (enabled) => {
+  if (enabled === undefined) return (await chrome.storage.local.get(PRO_HISTORY_KEY))[PRO_HISTORY_KEY];
+  await chrome.storage.local.set({ [PRO_HISTORY_KEY]: enabled });
+  return enabled;
 });
 
 /** 每秒刷新倒计时的定时器句柄；每次重新渲染前先清掉旧定时器 */
@@ -614,6 +618,27 @@ async function initRefreshSettings() {
   interval.addEventListener('change', save);
 }
 
+async function initDesktopPairing() {
+  const status = document.getElementById('pair-status');
+  const button = document.getElementById('unpair');
+  try {
+    const hash = (await chrome.storage.local.get(PAIR_KEY))[PAIR_KEY];
+    if (!hash) return;
+    status.textContent = '已配对 · ' + hash.slice(0, 8).toUpperCase();
+    button.hidden = false;
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await chrome.storage.local.remove(PAIR_KEY);
+        status.textContent = '已解除配对，下次查询需要重新确认。';
+        button.hidden = true;
+      } catch (error) { status.textContent = '解除失败：' + error.message; }
+      finally { button.disabled = false; }
+    });
+  } catch (error) { status.textContent = '读取配对信息失败：' + error.message; }
+}
+
+initDesktopPairing();
 initRefreshSettings();
 document.getElementById('refresh').addEventListener('click', () => load());
 document.getElementById('account').addEventListener('change', (event) => load(event.target.value));

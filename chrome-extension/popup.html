@@ -20,7 +20,7 @@
       margin-bottom: 10px;
     }
     header h1 { font-size: 15px; margin: 0; }
-    #refresh {
+    #refresh, #unpair {
       background: #35373b;
       color: #e8eaed;
       border: 1px solid #5f6368;
@@ -29,7 +29,7 @@
       cursor: pointer;
       font-size: 12px;
     }
-    #refresh:hover { background: #444746; }
+    #refresh:hover, #unpair:hover { background: #444746; }
     #refresh:disabled { opacity: 0.6; cursor: wait; }
     .settings { margin-bottom: 12px; color: #9aa0a6; font-size: 12px; }
     .settings summary { cursor: pointer; color: #e8eaed; }
@@ -97,7 +97,7 @@
     #pro-panel .pro-server { white-space: pre-line; margin: 4px 0; color: #bdc1c6; }
     #pro-panel .pro-warning { color: #fdd663; }
     #pro-panel .pro-estimate:not(:empty) { padding: 8px; margin: 6px 0; border-radius: 6px; background: #303236; }
-    #pro-panel summary { color: #8ab4f8; }
+    #pro-panel .pro-toggle { display: flex; align-items: center; gap: 6px; cursor: pointer; }
     #pro-panel .hint { color: #bdc1c6; margin: 4px 0 8px; }
     .pro-controls label { display: flex; align-items: center; justify-content: space-between; margin: 6px 0; }
     .pro-controls input, .pro-controls select, .pro-controls button { font: inherit; border-radius: 5px; padding: 5px; box-sizing: border-box; border: 1px solid #5f6368; background: #35373b; color: #e8eaed; width: 218px; }
@@ -175,6 +175,7 @@
     <label class="settings-row"><span>后台自动刷新额度</span><input id="auto-refresh" type="checkbox" disabled></label>
     <label class="settings-row" for="refresh-interval"><span>刷新间隔</span><select id="refresh-interval" disabled></select></label>
     <div id="settings-status" role="status" aria-live="polite">正在读取设置…</div>
+    <div class="settings-row"><span id="pair-status" role="status"></span><button id="unpair" hidden>解除桌面配对</button></div>
   </details>
 
   <div id="status" class="status">查询中…</div>

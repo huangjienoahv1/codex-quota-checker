@@ -91,7 +91,22 @@
     </div>
     <section id="accounts-panel" hidden aria-labelledby="accounts-heading">
       <div class="history-heading"><div class="heading-copy"><h2 id="accounts-heading">账号面板</h2><p>汇总本机曾查询过的账号，额度和卡片均为采集时的快照。</p></div><button id="accounts-reload" class="small">重新读取记录</button></div>
-      <p class="hint">切换 Codex 登录并查询后自动加入；不会保存登录令牌，不能同时刷新其他账号。超过 30 分钟的数据标记为过期；到重置或到期时刻仅提示核对，不自动推断额度恢复或卡片仍有效。</p>
+      <section id="chrome-quota" hidden aria-labelledby="chrome-heading">
+        <div class="service-heading">
+          <h3 id="chrome-heading">Chrome 多账号查询</h3>
+          <div class="service-actions">
+            <button class="small" id="chrome-scan">重新扫描</button>
+            <button class="small" id="chrome-cancel" hidden>停止查询</button>
+            <button id="chrome-query" disabled>查询所选额度</button>
+          </div>
+        </div>
+        <p>查询时自动匹配当前 Codex 登录。本机可查的账号直接刷新，其余账号依次打开 Chrome，同一账号只采集一次。</p>
+        <p class="hint">首次使用请在各资料的 chrome://extensions 重新加载「Codex 额度查询」，再核对配对码并允许连接。<strong id="chrome-code"></strong></p>
+        <div id="chrome-profiles"></div>
+        <label class="hint"><input id="chrome-identify" type="checkbox">本次强制打开所选资料，重新识别 Chrome 登录（浏览器换号或切换工作空间后使用）</label>
+        <p id="chrome-status" role="status"></p>
+      </section>
+      <p class="hint">超过 30 分钟的数据标记为过期。到重置或到期时刻仅提示核对，不自动推断额度恢复或卡片仍有效。</p>
       <div id="accounts-message" class="message" role="status" hidden></div>
       <div class="history-toolbar accounts-toolbar"><input id="accounts-search" type="search" aria-label="搜索账号" placeholder="搜索邮箱、套餐或账号标识"><select id="accounts-sort" aria-label="账号排序"><option value="recent">最近查询优先</option><option value="reset">最早重置时间优先</option><option value="expiry">重置卡最早到期优先</option></select></div>
       <p id="accounts-count" class="hint"></p>

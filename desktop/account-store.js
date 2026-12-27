@@ -15,6 +15,8 @@ const RESET_TOLERANCE_MS = 2 * SECOND_MS;
 const FORMAT_VERSION = 2;
 const STATE = Object.freeze({ OK: 'ok', ERROR: 'error' });
 const AVAILABLE = 'available';
+const PERSONAL_PLANS = new Set(['free', 'plus', 'pro', 'go']);
+const HASH = /^[a-f0-9]{64}$/;
 const text = (value) => typeof value === 'string' ? value.trim().slice(0, MAX_TEXT_LENGTH) : '';
 const validTime = (value) => Number.isFinite(value) && value > 0 && value <= 8640000000000000 ? value : null;
 
@@ -94,8 +96,44 @@ function cardsSnapshot(credits) {
   })).sort((a, b) => (a.expiresAt ?? Infinity) - (b.expiresAt ?? Infinity));
 }
 
+/** 只合并展示和历史，不重写原始采集或影响本机用卡、预测的身份。 */
+function groupedAccounts(rows, current) {
+  const groups = new Map();
+  for (const row of rows) {
+    const browserKey = row.key === current?.identityKey && current.browserKey || row.browserKey;
+    const groupKey = browserKey || row.key;
+    if (!groups.has(groupKey)) groups.set(groupKey, []);
+    groups.get(groupKey).push(row);
+  }
+  // 旧版个人订阅没有跨端标识。仅在同邮箱、同个人套餐且无冲突时折叠，团队不能按邮箱推断。
+  const personal = new Map();
+  for (const [key, group] of groups) {
+    const { label, plan } = group[0];
+    if (!label || !PERSONAL_PLANS.has(plan.toLowerCase())) continue;
+    const signature = JSON.stringify([label.trim().toLowerCase(), plan.toLowerCase()]);
+    if (!personal.has(signature)) personal.set(signature, []);
+    personal.get(signature).push(key);
+  }
+  for (const keys of personal.values()) {
+    if (keys.length !== 2 || keys.every((key) => groups.get(key).some((row) => row.browserKey))) continue;
+    groups.get(keys[0]).push(...groups.get(keys[1]));
+    groups.delete(keys[1]);
+  }
+  return Array.from(groups.values(), (group) => {
+    group.sort((a, b) => b.lastAttemptAt - a.lastAttemptAt);
+    const latest = group[0];
+    const best = (field) => group.reduce((a, b) => b[field] > a[field] ? b : a);
+    const usage = best('usageFetchedAt'), cards = best('cardsFetchedAt');
+    const owner = group.find((row) => row.alias) || group.find((row) => row.browserKey) || latest;
+    const { browserKey, ...account } = latest;
+    return { ...account, key: owner.key, alias: owner.alias, keys: group.map((row) => row.key),
+      label: usage.label || owner.label, plan: usage.plan, usage: usage.usage, usageFetchedAt: usage.usageFetchedAt,
+      cards: cards.cards, cardsFetchedAt: cards.cardsFetchedAt, cardsAvailableCount: cards.cardsAvailableCount };
+  });
+}
+
 class AccountStore {
-  constructor(file) { this.file = file; this.db = null; }
+  constructor(file, identity = () => null) { this.file = file; this.db = null; this.identity = identity; }
 
   /** SQLite 事务保证采集记录和最新成功指针同时写入，损坏库不自动重建。 */
   open() {
@@ -130,6 +168,14 @@ class AccountStore {
       // 提前检查实际表结构；失败时不覆盖旧资料，也不伪装为空面板。
       db.prepare('SELECT key, label, alias, plan, latest_id, usage_id, cards_id FROM accounts LIMIT 0').all();
       db.prepare('SELECT id, account_key, fetched_at, usage_state, cards_state, usage_json, cards_json FROM samples LIMIT 0').all();
+      db.exec(`BEGIN IMMEDIATE;
+        CREATE TABLE IF NOT EXISTS account_links (
+          local_key TEXT PRIMARY KEY REFERENCES accounts(key), browser_key TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS chrome_profiles (
+          profile TEXT PRIMARY KEY, account_key TEXT NOT NULL REFERENCES accounts(key)
+        );
+        COMMIT;`);
       this.db = db;
       return db;
     } catch (error) {
@@ -138,7 +184,46 @@ class AccountStore {
     }
   }
 
-  record(result) {
+  /** 插件与当前登录可能同时查询，旧快照不能覆盖刚刚写入的更新数据。 */
+  recordBrowser({ identityKey, fetchedAt, usage, credits }, profile) {
+    if (typeof identityKey !== 'string' || !/^[a-f0-9]{64}$/.test(identityKey) ||
+        !validTime(fetchedAt) || fetchedAt > Date.now() || !validUsage(usage)) {
+      throw new Error('插件返回的身份、采集时间或额度无效，未覆盖原记录。');
+    }
+    const latest = this.open().prepare(`SELECT s.fetched_at FROM accounts a
+      JOIN samples s ON s.id = a.latest_id WHERE a.key = ?`).get(identityKey);
+    if (latest && latest.fetched_at >= fetchedAt) throw new Error('此账号已有同一时间或更新的记录，已保留原记录。');
+    const cardsOk = Array.isArray(credits?.credits) && credits.credits.every((card) => card?.status === AVAILABLE);
+    this.record({ identityKey, fetchedAt, usage, credits: cardsOk ? credits : null }, profile);
+    return this.summary({ identityKey, fetchedAt, usage }, cardsOk);
+  }
+
+  summary({ identityKey, fetchedAt, usage }, cardsOk) {
+    const windows = usageSnapshot(usage, fetchedAt).windows.filter((win) => !win.model);
+    return { label: text(usage.email) || identityKey.slice(0, 12), windows, cardsOk };
+  }
+
+  profileKey(profile) {
+    return this.open().prepare('SELECT account_key FROM chrome_profiles WHERE profile = ?').get(profile)?.account_key;
+  }
+
+  /** 旧插件的 savedAt 原样回传。仅接受两次不同毫秒时间都唯一匹配同一账号的情况。 */
+  legacyProfileKey(times) {
+    const recent = this.open().prepare(`SELECT account_key, fetched_at FROM samples
+      WHERE usage_state = ? ORDER BY id DESC LIMIT 500`).all(STATE.OK);
+    const matches = recent.filter((row) => times.has(row.fetched_at));
+    if (matches.length < 2 || matches[0].fetched_at === matches[1].fetched_at ||
+        matches[0].account_key !== matches[1].account_key) return null;
+    const latest = new Set(matches.slice(0, 2).map((row) => row.fetched_at));
+    return matches.filter((row) => latest.has(row.fetched_at)).length === 2 ? matches[0].account_key : null;
+  }
+
+  bindProfile(profile, key) {
+    this.open().prepare(`INSERT INTO chrome_profiles(profile, account_key) VALUES (?, ?)
+      ON CONFLICT(profile) DO UPDATE SET account_key = excluded.account_key`).run(profile, key);
+  }
+
+  record(result, profile = null) {
     if (!/^[a-f0-9]{64}$/.test(result.identityKey || '')) throw new Error('缺少稳定的用户或账户标识，本次未记录，已有账号数据保持不变。');
     if (!validTime(result.fetchedAt)) throw new Error('采集时间无效，本次未记录。');
     const db = this.open();
@@ -153,6 +238,11 @@ class AccountStore {
     db.exec('BEGIN IMMEDIATE');
     try {
       db.prepare('INSERT INTO accounts (key, label, plan) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING').run(key, label, plan);
+      if (profile && usageOk) this.bindProfile(profile, key);
+      if (!profile && usageOk && HASH.test(result.browserKey || '')) {
+        db.prepare(`INSERT INTO account_links(local_key, browser_key) VALUES (?, ?)
+          ON CONFLICT(local_key) DO UPDATE SET browser_key = excluded.browser_key`).run(key, result.browserKey);
+      }
       const inserted = db.prepare(`INSERT INTO samples (account_key, fetched_at, usage_state, cards_state, usage_json, cards_json)
         VALUES (?, ?, ?, ?, ?, ?)`).run(key, result.fetchedAt, usageOk ? STATE.OK : STATE.ERROR, cardsOk ? STATE.OK : STATE.ERROR, usage, cards);
       const id = Number(inserted.lastInsertRowid);
@@ -169,31 +259,36 @@ class AccountStore {
   }
 
   forecast(key, sampleId) {
-    const { items } = this.history(key);
+    const { items } = this.history(key, null, false);
     if (items[0]?.id !== sampleId || !items[0].usage) return null;
     return { primary: forecastWindow(items, '短期窗口'), secondary: forecastWindow(items, '长期窗口') };
   }
 
   list() {
-    return this.open().prepare(`SELECT a.key, a.label, a.alias, a.plan, s.fetched_at AS lastAttemptAt,
+    const rows = this.open().prepare(`SELECT a.key, a.label, a.alias, a.plan, s.fetched_at AS lastAttemptAt,
+      l.browser_key AS browserKey,
       s.usage_state AS usageState, s.cards_state AS cardsState,
       u.fetched_at AS usageFetchedAt, u.usage_json AS usageJson,
       c.fetched_at AS cardsFetchedAt, c.cards_json AS cardsJson
       FROM accounts a JOIN samples s ON s.id = a.latest_id
+      LEFT JOIN account_links l ON l.local_key = a.key
       LEFT JOIN samples u ON u.id = a.usage_id LEFT JOIN samples c ON c.id = a.cards_id
       ORDER BY s.id DESC`).all().map((row) => {
       const { usageJson, cardsJson, ...account } = row;
       return { ...account, usage: usageJson === null ? null : JSON.parse(usageJson), ...decodeCards(cardsJson) };
     });
+    return groupedAccounts(rows, this.identity());
   }
 
   /** 游标只控制同账号记录的分页，不能拼接 SQL 或路径。 */
-  history(key, before = null) {
+  history(key, before = null, grouped = true) {
     if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) ||
         (before !== null && (!Number.isSafeInteger(before) || before <= 0))) throw new Error('账号或分页参数无效。');
+    const keys = grouped ? this.list().find((row) => row.keys.includes(key))?.keys || [key] : [key];
     const rows = this.open().prepare(`SELECT id, fetched_at AS fetchedAt, usage_state AS usageState,
       cards_state AS cardsState, usage_json AS usageJson, cards_json AS cardsJson
-      FROM samples WHERE account_key = ? AND (? IS NULL OR id < ?) ORDER BY id DESC LIMIT ?`).all(key, before, before, PAGE_SIZE + 1);
+      FROM samples WHERE account_key IN (${keys.map(() => '?').join(',')}) AND (? IS NULL OR id < ?)
+      ORDER BY id DESC LIMIT ?`).all(...keys, before, before, PAGE_SIZE + 1);
     const hasMore = rows.length > PAGE_SIZE;
     const items = rows.slice(0, PAGE_SIZE).map(({ usageJson, cardsJson, ...row }) => ({ ...row,
       usage: usageJson === null ? null : JSON.parse(usageJson), ...decodeCards(cardsJson) }));
